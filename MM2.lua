@@ -1,31 +1,8 @@
 ﻿--!nocheck
---[[
-    MM2 Auto Token Collector - v0.1 (Millbase test build)
-    Target executor: Potassium (also works on anything with standard Luau + Roblox APIs)
-
-    What it does:
-      - Scans the current map for coin/token pickups by name + class heuristics
-      - Uses PathfindingService to walk the local character to the nearest coin
-      - Handles blocked paths, timeouts, and coin removal (ChildRemoved)
-      - Optional proximity avoidance for the Murderer role
-      - RightShift to toggle on/off
-      - Minimal ScreenGui HUD showing state + coins remaining
-      - _G.AutoWalk exposed for live poking from MCP execs
-
-    Tuning knobs live in CONFIG at the top. Debug prints gated behind CONFIG.DEBUG.
-
-    Notes for ENI (dev):
-      - Coin/map names are placeholders based on common MM2 layouts. First run should
-        call AutoWalk.probe() from the console to confirm the real names in Millbase,
-        then update CONFIG.COIN_NAMES / CONFIG.MAP_PATHS.
-      - Movement uses Humanoid:MoveTo + MoveToFinished. Do NOT per-frame set CFrame
-        or Velocity - pathing speeds here stay in MM2's validation envelope.
-]]
+-- MM2 Auto Token Collector
 
 ------------------------------------------------------------------------
--- Kill any previous instance of this script before we set up a new one.
--- Runs FIRST so leftover connections, drawings, and the Rayfield window
--- from a previous paste are fully torn down before we start fresh.
+-- Previous-instance cleanup
 ------------------------------------------------------------------------
 if _G.MM2AutoToken_Cleanup then
     pcall(_G.MM2AutoToken_Cleanup)
@@ -48,183 +25,86 @@ local LocalPlayer = Players.LocalPlayer
 -- Config
 ------------------------------------------------------------------------
 local CONFIG = {
-    DEBUG = true,
-
-    -- Hotkey to toggle the collector
+    DEBUG      = true,
     TOGGLE_KEY = Enum.KeyCode.RightShift,
 
-    -- Confirmed via live recon on place_id 142823291 (MM2):
-    --   Lobby coins:  Workspace.Station.CoinContainer.Coin_Server (BasePart w/ TouchInterest)
-    --   Round coins:  not present until a round starts - map folder name TBD
-    -- The scanner checks all configured roots in order, first non-empty wins,
-    -- and will fall back to a workspace-wide search if none match.
+    -- Scanner targets
     MAP_PATHS = {
-        {"Station", "CoinContainer"},  -- lobby (always present)
-        {"Map"},                        -- round map (likely)
+        {"Station", "CoinContainer"},
+        {"Map"},
         {"CurrentMap"},
         {"Maps", "Current"},
     },
-
-    -- Confirmed names across multiple MM2 game modes:
-    --   "coin_server" - regular round coin pickups (Part with TouchInterest).
-    --     CONFIRMED: Workshop round shows 97 matches, 100% real pickups.
-    --   "snowflake"   - Christmas 2026 event. CONFLICTS with decorations
-    --     that share the exact name. Disable for lobby-noise-free behavior.
-    --   "coin"/"token"/"pickup" - generic fallbacks for new game modes.
     COIN_NAMES   = { "coin_server", "snowflake", "coin", "token", "pickup" },
     COIN_CLASSES = { "Part", "MeshPart", "UnionOperation", "Model" },
 
-    -- Round-only mode: when ON, drops event/lobby pickup names from the
-    -- scanner so the bot ignores lobby entirely and only hunts round coins.
-    -- Default ON because rounds are where coin collection actually happens.
+    -- Filtering
     ROUND_ONLY = true,
-    ROUND_ONLY_DROP_NAMES = { "snowflake" },  -- names stripped when ROUND_ONLY is on
+    ROUND_ONLY_DROP_NAMES = { "snowflake" },
 
-    -- STRICT MODE (default on): the matched instance's PARENT must have one of
-    -- these names.
     STRICT_PARENT = true,
     COIN_PICKUP_PARENTS = {
         "Lobby", "Map", "Maps", "CoinContainer", "Pickups", "Coins",
     },
 
-    -- Per-name class whitelists. If a name is in here, the matched instance
-    -- MUST be one of the listed classes.
     COIN_NAME_CLASS_RULES = {
         snowflake   = { "Model" },
         coin_server = { "Part", "MeshPart" },
     },
+    COIN_NAME_MIN_PARTS         = { snowflake = 2 },
+    COIN_NAME_REQUIRED_CHILDREN = { snowflake = { "Snowflake" } },
 
-    -- Per-name minimum BasePart children count (direct children only).
-    -- Real pickups are structured models; decorations are single-part.
-    COIN_NAME_MIN_PARTS = {
-        snowflake = 2,
-    },
-
-    -- Per-name REQUIRED child names. The matched instance must contain a
-    -- direct child with one of these names. Recon-verified:
-    --   pickup Snowflake Model = children [Top, Snowflake]
-    --   decoration Snowflake Model = children [Top]  (no "Snowflake" child)
-    -- Requiring a "Snowflake" child kills every decoration variant.
-    COIN_NAME_REQUIRED_CHILDREN = {
-        snowflake = { "Snowflake" },
-    },
-
-    -- Lobby safe mode - DISABLED BY DEFAULT because MM2 keeps the Lobby
-    -- container in workspace during rounds too, making auto-detect unreliable.
-    -- The coin filter is now strict enough to reject decorations directly,
-    -- so this is just a user-toggleable override.
     LOBBY_SAFE_MODE = false,
-    ROUND_MAP_NAMES = {
-        "CurrentMap", "GameMap", "ActiveMap",
-    },
+    ROUND_MAP_NAMES = { "CurrentMap", "GameMap", "ActiveMap" },
 
-    -- If ANY ancestor (up to workspace) has one of these names, the instance
-    -- is treated as decoration and skipped. Case-insensitive substring match.
-    -- Keep these SPECIFIC - generic words ("shop", "stand") match real map
-    -- container names (e.g. "ToyShop") and kill legit pickups.
-    COIN_ANCESTOR_EXCLUDE = {
-        "decoration", "decorations", "ornament",
-    },
+    COIN_ANCESTOR_EXCLUDE = { "decoration", "decorations", "ornament" },
+    COIN_NAME_EXCLUDE     = { "snowflakes", "snow_detail_straight" },
 
-    -- Exact-name exclude safety net.
-    COIN_NAME_EXCLUDE = {
-        "snowflakes",
-        "snow_detail_straight",
-    },
-
-    -- Fallback full-rescan interval. Event hooks handle coin add/remove in
-    -- real time; this is just insurance against missed events / container swaps
-    -- (e.g. a round starts and a whole new Map folder appears).
-    AUTO_RESCAN_INTERVAL = 10.0,
-
-    -- Hide ESP box when a coin has drifted this many studs from where it was
-    -- first seen - MM2 animates a collected coin upward before despawning it,
-    -- and we don't want the box floating with it.
+    -- Scan / ESP
+    AUTO_RESCAN_INTERVAL      = 10.0,
     COLLECTED_DRIFT_THRESHOLD = 3.0,
+    GLOBAL_COIN_SCAN          = true,
 
-    -- When true, the scanner scans ALL workspace descendants (not just a single
-    -- "map root"). Catches coins wherever they live: lobby, round map, event folders.
-    GLOBAL_COIN_SCAN = true,
-
-    -- Pathfinding agent - tuned for MM2's elevated geometry.
+    -- Pathfinding
     AGENT = {
-        AgentRadius      = 2,       -- smaller = tighter squeezes through gaps
+        AgentRadius      = 2,
         AgentHeight      = 5,
         AgentCanJump     = true,
-        AgentJumpHeight  = 12,      -- was 7 - MM2 has plenty of 8+ stud ledges
-        AgentMaxSlope    = 60,      -- was 45 - climb steeper ramps
+        AgentJumpHeight  = 12,
+        AgentMaxSlope    = 60,
         WaypointSpacing  = 3,
-        Costs = {
-            Plastic = 1,
-            Grass   = 1,
-            Wood    = 1,
-            Water   = 10,
-        },
+        Costs = { Plastic = 1, Grass = 1, Wood = 1, Water = 10 },
     },
 
     -- Timing
     WAYPOINT_TIMEOUT = 1.5,
     COIN_TIMEOUT     = 8.0,
     BLACKLIST_TIME   = 15.0,
-    IDLE_RESCAN      = 0.4,  -- was 1.5 - snappier recovery when no coins
+    IDLE_RESCAN      = 0.4,
 
-    -- Collect-on-pass: if we're this close to the target we're touching it
-    -- (MM2 coin hitboxes are ~3-4 studs). Below this = physical overlap.
-    -- Too big = bot stops short of coin; too small = waits unnecessarily.
-    COLLECTION_RADIUS = 2.5,
-
-    -- After "reaching" a coin (touched or close enough), blacklist it for
-    -- this long so we don't re-target it while the game processes the pickup.
-    -- Prevents the "infinite near-coin loop" bug.
+    -- Collect behaviour
+    COLLECTION_RADIUS       = 2.5,
     JUST_COLLECTED_COOLDOWN = 1.2,
+    FIRST_FAIL_COOLDOWN     = 4.0,
+    REPEAT_FAIL_COOLDOWN    = 45.0,
+    MAX_FAIL_COUNT          = 2,
+    INTER_COIN_WAIT         = 0.0,
 
-    -- Short blacklist when a walk fails for the first time (might just be a
-    -- temporarily blocked path - try again soon).
-    FIRST_FAIL_COOLDOWN = 4.0,
-
-    -- Hard blacklist when a coin has failed multiple times in a row - it's
-    -- likely unreachable (stuck in a box, behind geometry) and will despawn
-    -- on its own soon.
-    REPEAT_FAIL_COOLDOWN = 45.0,
-
-    -- How many consecutive failures before we consider a coin "unreachable"
-    -- and apply the long blacklist.
-    MAX_FAIL_COUNT = 2,
-
-    -- Minimum gap between finishing one coin and starting the next.
-    INTER_COIN_WAIT = 0.0,
-
-    -- Stuck detection: if the character hasn't moved more than this many studs
-    -- in STUCK_WINDOW seconds while pathing, abandon the path and try a new one.
+    -- Stuck detection
     STUCK_DISTANCE = 1.5,
     STUCK_WINDOW   = 1.2,
 
-    -- Per-round collection cap. Auto-set at startup based on Elite gamepass
-    -- ownership: 50 with Elite, 40 without. See ELITE_GAMEPASS_IDS below.
-    MAX_OWN_COLLECTS         = 40,   -- default, overridden on startup
-    CAP_WITH_ELITE           = 50,
-    CAP_WITHOUT_ELITE        = 40,
-    ROUND_END_EMPTY_SECONDS  = 4.0,
+    -- Cap (set at startup based on Elite gamepass ownership)
+    MAX_OWN_COLLECTS        = 40,
+    CAP_WITH_ELITE          = 50,
+    CAP_WITHOUT_ELITE       = 40,
+    ROUND_END_EMPTY_SECONDS = 4.0,
+    ELITE_GAMEPASS_IDS      = { 429957 },
 
-    -- MM2 Elite gamepass. Owners get a 50-coin bag; non-owners get 40.
-    -- Verified ID per LO: 429957.
-    ELITE_GAMEPASS_IDS = { 429957 },
+    TRACKING_MAX_DISTANCE = 300,
+    AUTO_RESPAWN_AT_CAP   = false,
 
-    -- Max distance from character to even CONSIDER a coin for walking to.
-    -- Protects against: dying (char goes to weird position → all coins look
-    -- impossibly far), and coins across the map we have no business chasing.
-    -- Separate from ESP max distance (which only affects the visual overlay).
-    TRACKING_MAX_DISTANCE    = 300,
-
-    -- Auto-respawn the character when we hit MAX_OWN_COLLECTS (so we reset
-    -- for the next life/round immediately). OFF by default - user opt-in.
-    AUTO_RESPAWN_AT_CAP = false,
-
-    -- LIVE per-round pickup counter paths (VERIFIED via watcher - these are
-    -- the labels that tick +1 the moment you touch a pickup). One per currency
-    -- type (regular coins, snow tokens for Christmas, Easter eggs, candy for
-    -- Halloween, BeachBall for Summer). Only the active one goes above zero
-    -- during a round, but we sum them all in case multiple are active.
+    -- In-game bag counter paths (per currency type)
     BAG_LABEL_PATHS = {
         { "MainGUI", "Game", "CoinBags", "Container", "Coin",      "CurrencyFrame", "Icon", "Coins" },
         { "MainGUI", "Game", "CoinBags", "Container", "SnowToken", "CurrencyFrame", "Icon", "Coins" },
@@ -233,33 +113,27 @@ local CONFIG = {
         { "MainGUI", "Game", "CoinBags", "Container", "BeachBall", "CurrencyFrame", "Icon", "Coins" },
     },
 
-    -- Cluster targeting: when picking a coin, prefer ones with OTHER coins
-    -- nearby - more value per path. Score = effectiveDist / (1 + count*weight)
-    -- where count = coins within CLUSTER_RADIUS of the candidate.
-    CLUSTER_RADIUS      = 25,
-    CLUSTER_WEIGHT      = 0.12,
+    -- Targeting
+    CLUSTER_RADIUS    = 25,
+    CLUSTER_WEIGHT    = 0.12,
+    LOS_SKIP_DISTANCE = 15,
 
-    -- Tunnel-friendly LOS: if the coin is this close directly, trust direct
-    -- distance (don't penalize for LOS block - in tunnels nothing has LOS).
-    LOS_SKIP_DISTANCE   = 15,
-
-    -- Path visualization (thin cyan line through the waypoints the bot is following)
+    -- Path visualization
     PATH_VIZ = {
-        enabled   = true,
-        color     = Color3.fromRGB(0, 220, 255),
-        thickness = 2,
+        enabled      = true,
+        color        = Color3.fromRGB(0, 220, 255),
+        thickness    = 2,
         transparency = 0.85,
     },
-
 }
 
 ------------------------------------------------------------------------
--- Forward-declarations (so nested functions can reference them)
+-- Forward declarations
 ------------------------------------------------------------------------
-local AutoWalk        -- populated near end of file
-local hookCoinRemoval -- defined below
-local State           -- actual table assigned where State was declared
-local EspState        -- same deal, assigned later
+local AutoWalk
+local hookCoinRemoval
+local State
+local EspState
 
 ------------------------------------------------------------------------
 -- Logging
@@ -303,18 +177,12 @@ local function resolvePath(root, parts)
     return node
 end
 
--- Detect whether we're currently in the lobby (vs an active round map).
--- Heuristic: we're in lobby if a workspace child named "Lobby" exists AND
--- none of the known round-map names are present. False positives are better
--- than false negatives here - missing a round means no collection.
 local function isInLobby()
     local hasLobby = Workspace:FindFirstChild("Lobby") ~= nil
     if not hasLobby then return false end
     for _, n in ipairs(CONFIG.ROUND_MAP_NAMES or {}) do
         if Workspace:FindFirstChild(n) then return false end
     end
-    -- Also treat any workspace Model/Folder whose name contains "map" as a
-    -- round indicator (except "Lobby" itself).
     for _, child in ipairs(Workspace:GetChildren()) do
         if (child:IsA("Folder") or child:IsA("Model"))
            and child.Name ~= "Lobby"
@@ -332,7 +200,6 @@ local function findMapRoot()
             return node
         end
     end
-    -- Fallback: look for any Folder/Model under workspace that looks map-ish
     for _, child in ipairs(Workspace:GetChildren()) do
         if (child:IsA("Folder") or child:IsA("Model"))
            and string.find(string.lower(child.Name), "map") then
@@ -354,7 +221,6 @@ local function isPickupParent(parent)
     return false
 end
 
--- Walk up ancestors looking for red-flag folder names. True = exclude.
 local function hasDecorationAncestor(inst)
     local patterns = CONFIG.COIN_ANCESTOR_EXCLUDE or {}
     if #patterns == 0 then return false end
@@ -373,16 +239,15 @@ local function hasDecorationAncestor(inst)
     return false
 end
 
+-- Multi-layer coin filter: name exclude -> name match -> class rule -> min parts
+-- -> required children -> strict parent -> ancestor exclude
 local function looksLikeCoin(inst)
     local lname = string.lower(inst.Name)
 
-    -- 1. Exact name exclude
     for _, bad in ipairs(CONFIG.COIN_NAME_EXCLUDE or {}) do
         if lname == bad then return false end
     end
 
-    -- 2. Name must match one of the configured coin names.
-    --    ROUND_ONLY: skip any name in ROUND_ONLY_DROP_NAMES (lobby events).
     local matchedName = nil
     for _, needle in ipairs(CONFIG.COIN_NAMES) do
         local dropped = false
@@ -398,8 +263,6 @@ local function looksLikeCoin(inst)
     end
     if not matchedName then return false end
 
-    -- 3. Per-name class rule: some names require a specific class to count
-    --    as a real pickup (e.g. snowflake pickups are Models, never MeshParts)
     local classRule = CONFIG.COIN_NAME_CLASS_RULES
                       and CONFIG.COIN_NAME_CLASS_RULES[matchedName]
     if classRule then
@@ -410,7 +273,6 @@ local function looksLikeCoin(inst)
         if not ok then return false end
     end
 
-    -- 4. Per-name min BasePart children
     local minParts = CONFIG.COIN_NAME_MIN_PARTS
                      and CONFIG.COIN_NAME_MIN_PARTS[matchedName]
     if minParts and inst:IsA("Model") then
@@ -424,9 +286,6 @@ local function looksLikeCoin(inst)
         if count < minParts then return false end
     end
 
-    -- 4b. Per-name required child names: the matched model must have a direct
-    --     child with one of these names (kills decorations with identical outer
-    --     name but different internal structure).
     local reqChildren = CONFIG.COIN_NAME_REQUIRED_CHILDREN
                         and CONFIG.COIN_NAME_REQUIRED_CHILDREN[matchedName]
     if reqChildren and inst:IsA("Model") then
@@ -437,21 +296,15 @@ local function looksLikeCoin(inst)
         if not found then return false end
     end
 
-    -- 5. Strict parent: the immediate parent must be a known pickup container
     if CONFIG.STRICT_PARENT and not isPickupParent(inst.Parent) then
         return false
     end
 
-    -- 6. Ancestor exclude: skip anything inside Decoration / Display / Shop etc.
     if hasDecorationAncestor(inst) then return false end
 
     return true
 end
 
--- A matched instance may be a parent Model whose child is also matched (e.g.
--- Snowflake Model containing a Snowflake MeshPart). We only want ONE entry per
--- physical pickup. Prefer the one with a position (Model needs PrimaryPart or
--- a BasePart child; a bare MeshPart always has one).
 local function pickPrimary(inst)
     if inst:IsA("BasePart") then return inst end
     if inst:IsA("Model") then
@@ -477,9 +330,8 @@ local function coinPosition(inst)
     return nil
 end
 
--- Track which containers we've seen coins live under, so we can hook ChildAdded
--- on them for instant new-coin detection (instead of polling).
-local KnownContainers = setmetatable({}, { __mode = "k" }) -- weak keys
+-- Containers where coins have been seen (for ChildAdded hooks)
+local KnownContainers = setmetatable({}, { __mode = "k" })
 
 local function scanCoinsIn(root, acc, seen, seenPrimary)
     if not root then return end
@@ -492,7 +344,7 @@ local function scanCoinsIn(root, acc, seen, seenPrimary)
                 table.insert(acc, {
                     instance = inst,
                     position = primary.Position,
-                    origin   = primary.Position,  -- remember spawn pos for drift-detect
+                    origin   = primary.Position,
                 })
                 if inst.Parent then KnownContainers[inst.Parent] = true end
             end
@@ -504,8 +356,6 @@ local function scanCoins(mapRoot)
     local coins, seen, seenPrimary = {}, {}, {}
     scanCoinsIn(mapRoot, coins, seen, seenPrimary)
     if CONFIG.GLOBAL_COIN_SCAN then
-        -- Full workspace sweep - catches coins anywhere (lobby, round map,
-        -- event folders) regardless of whether MAP_PATHS matched.
         for _, child in ipairs(Workspace:GetChildren()) do
             if child ~= mapRoot and (child:IsA("Folder") or child:IsA("Model")) then
                 scanCoinsIn(child, coins, seen, seenPrimary)
@@ -515,8 +365,6 @@ local function scanCoins(mapRoot)
     return coins
 end
 
--- Try to register a potential coin instance. Cheap filter first (name + class)
--- to avoid doing work for every single thing added to workspace.
 local function tryRegisterCoin(inst)
     if not (inst and inst.Parent) then return end
     if not isCoinClass(inst) then return end
@@ -534,13 +382,9 @@ local function tryRegisterCoin(inst)
     if inst.Parent then KnownContainers[inst.Parent] = true end
 end
 
--- Single workspace-wide DescendantAdded hook - catches coins spawning in ANY
--- container, including ones we haven't seen yet. The looksLikeCoin filter is
--- cheap (string compare + parent name check) so this is OK to run per-add.
 local function hookContainerAdds()
     if State.connections.workspaceAdded then return end
     State.connections.workspaceAdded = Workspace.DescendantAdded:Connect(function(inst)
-        -- Defer one tick so Model children/PrimaryPart get parented first
         task.defer(tryRegisterCoin, inst)
     end)
 end
@@ -567,24 +411,22 @@ end
 -- State
 ------------------------------------------------------------------------
 State = {
-    failureCount     = {},   -- [coinInstance] = consecutive-failures count
-    recentCollects   = {},   -- array of { pos = Vector3, expires = tick } - kills respawn-chasing
-    pendingOwn       = {},   -- [coinInstance] = expiry - coin we JUST touched, if removed in this window it counts as OUR collect
-    ownCollects      = 0,    -- how many WE have personally collected this round
-    emptyCoinsSince  = nil,  -- tick when coin list first became empty (for round-end detect)
-    running          = false,
-    mapRoot          = nil,
-    coins            = {},        -- array of { instance, position }
-    blacklist        = {},        -- [instance] = unblacklist tick
-    currentTarget    = nil,
-    coinsCollected   = 0,
-    lastStatus       = "idle",
-    connections      = {},
-    hasElite         = false,  -- set by detectElite() at startup
+    failureCount    = {},
+    recentCollects  = {},
+    pendingOwn      = {},
+    ownCollects     = 0,
+    emptyCoinsSince = nil,
+    running         = false,
+    mapRoot         = nil,
+    coins           = {},
+    blacklist       = {},
+    currentTarget   = nil,
+    coinsCollected  = 0,
+    lastStatus      = "idle",
+    connections     = {},
+    hasElite        = false,
 }
 
--- Detect MM2 Elite gamepass. Tries every candidate ID in CONFIG.ELITE_GAMEPASS_IDS.
--- Sets State.hasElite + CONFIG.MAX_OWN_COLLECTS accordingly. Non-blocking (spawns).
 local function detectElite()
     task.spawn(function()
         local owns = false
@@ -636,22 +478,17 @@ local function refreshCoins()
         State.coins = {}
         return
     end
-    -- mapRoot may be nil; scanCoins handles that and falls through to global sweep
     State.coins = scanCoins(State.mapRoot)
     log("coins found:", #State.coins,
         "(mapRoot:", State.mapRoot and State.mapRoot:GetFullName() or "nil",
         "globalScan:", tostring(CONFIG.GLOBAL_COIN_SCAN), ")")
-    -- Make sure the removal hook is live so collected coins drop from the list
     hookCoinRemoval()
-    -- Hook ChildAdded on every container we now know about
     hookContainerAdds()
 end
 
--- Cheap line-of-sight check via raycast. If something solid sits between us
--- and the target coin, we're not "close" to it in any meaningful sense - even
--- 3 studs through a wall could mean 50 studs of actual path. We use this to
--- inflate the effective distance of blocked coins so the retargeter stops
--- flip-flopping between coins on opposite sides of geometry.
+------------------------------------------------------------------------
+-- Line of sight / effective distance
+------------------------------------------------------------------------
 local LOS_PARAMS = RaycastParams.new()
 LOS_PARAMS.FilterType  = Enum.RaycastFilterType.Exclude
 LOS_PARAMS.IgnoreWater = true
@@ -661,21 +498,15 @@ local function hasLineOfSight(fromPos, targetPos)
     local dir = targetPos - fromPos
     local hit = Workspace:Raycast(fromPos, dir, LOS_PARAMS)
     if not hit then return true end
-    -- Allow a bit of tolerance - we might hit the coin's own hitbox
     return (hit.Position - targetPos).Magnitude < 3
 end
 
--- Effective distance: direct distance, inflated when LOS is blocked. Used
--- EVERYWHERE we pick a target so the bot stops chasing coins through walls.
--- Close coins skip the LOS check (in tunnels NOTHING has LOS → everything
--- would be penalized equally → no useful signal).
-local LOS_BLOCKED_MULT = 2.2   -- was 3.5 - less aggressive, better for tunnels
+local LOS_BLOCKED_MULT = 2.2
 local function effectiveDistance(fromPos, coinPos)
     local direct = (coinPos - fromPos).Magnitude
     if direct < (CONFIG.LOS_SKIP_DISTANCE or 15) then
-        return direct   -- too close to bother raycasting
+        return direct
     end
-    -- Raise the ray a little off the ground so the floor doesn't count as a block
     local fromEye = fromPos + Vector3.new(0, 2, 0)
     local toEye   = coinPos + Vector3.new(0, 1, 0)
     if hasLineOfSight(fromEye, toEye) then
@@ -684,7 +515,9 @@ local function effectiveDistance(fromPos, coinPos)
     return direct * LOS_BLOCKED_MULT
 end
 
--- Remove expired entries from the recently-collected position list
+------------------------------------------------------------------------
+-- Respawn protection
+------------------------------------------------------------------------
 local function pruneRecentCollects()
     local now = tick()
     local keep = {}
@@ -694,8 +527,7 @@ local function pruneRecentCollects()
     State.recentCollects = keep
 end
 
--- Is this position near somewhere we just collected? (respawn protection)
-local RESPAWN_IGNORE_RADIUS = 4.0   -- studs
+local RESPAWN_IGNORE_RADIUS = 4.0
 local function isAtRecentCollect(pos)
     for _, rc in ipairs(State.recentCollects) do
         if (pos - rc.pos).Magnitude < RESPAWN_IGNORE_RADIUS then
@@ -705,9 +537,9 @@ local function isAtRecentCollect(pos)
     return false
 end
 
--- Read the live per-round pickup count from MainGUI.Game.CoinBags. Sums all
--- currency bag types (regular coin, snow token, egg, candy, etc) so we're
--- correct regardless of which event is running. Returns nil if nothing found.
+------------------------------------------------------------------------
+-- Bag counter (reads live in-game HUD value)
+------------------------------------------------------------------------
 local function readBagCount()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg then return nil end
@@ -729,7 +561,6 @@ local function readBagCount()
     return found and total or nil
 end
 
--- Cull entries whose instance is no longer in workspace (round end etc.)
 local function cullStaleCoins()
     local kept = {}
     for _, c in ipairs(State.coins) do
@@ -740,8 +571,6 @@ local function cullStaleCoins()
     State.coins = kept
 end
 
--- Count how many OTHER known coins sit within CLUSTER_RADIUS of pos. Used to
--- reward cluster targets (more coins per trip).
 local function clusterCountAround(pos, excludeInst)
     local r = CONFIG.CLUSTER_RADIUS or 25
     local n = 0
@@ -770,10 +599,9 @@ local function nearestCoin(fromPos)
                 c.position = pos
                 local direct = (pos - fromPos).Magnitude
                 if direct <= maxTrack then
-                    -- LOS-adjusted distance, then cluster-adjusted score
-                    local eff = effectiveDistance(fromPos, pos)
+                    local eff    = effectiveDistance(fromPos, pos)
                     local nearby = clusterCountAround(pos, c.instance)
-                    local score = eff / (1 + nearby * cw)
+                    local score  = eff / (1 + nearby * cw)
                     if (not bestScore) or score < bestScore then
                         best, bestScore = c, score
                     end
@@ -796,13 +624,9 @@ end
 ------------------------------------------------------------------------
 -- Movement
 ------------------------------------------------------------------------
--- Force-jump via every mechanism Roblox exposes. Minimal anti-spam cooldown
--- (one frame worth) so a call per frame can't fire on the SAME frame twice -
--- but doesn't limit back-to-back jumps the way a longer cooldown would.
--- The real flying prevention is the per-waypoint single-call guard in walkPath.
 local VIM = game:GetService("VirtualInputManager")
 local lastJumpTime = 0
-local JUMP_COOLDOWN = 0.05   -- ~1 frame - allows true bunny-hop
+local JUMP_COOLDOWN = 0.05
 local function forceJump(hum)
     local now = tick()
     if now - lastJumpTime < JUMP_COOLDOWN then return end
@@ -817,17 +641,13 @@ local function forceJump(hum)
     end)
 end
 
--- Standard-pattern path walker: hum:MoveTo + MoveToFinished per waypoint.
--- Smooth WITHIN a single path (Roblox handles the walk animation).
--- The momentum bridge in the main loop handles smoothness BETWEEN paths.
--- Abort check runs in parallel to interrupt a walk when target dies.
 local function walkPath(path, shouldAbort)
     local _, hum, hrp = getCharacter()
     if not hum or not hrp then return false end
     local waypoints = path:GetWaypoints()
     State.currentPath = waypoints
 
-    for i = 2, #waypoints do   -- skip index 1 (that's our current position)
+    for i = 2, #waypoints do
         if not State.running then State.currentPath = nil; return false end
         if shouldAbort and shouldAbort() then
             State.currentPath = nil
@@ -836,7 +656,6 @@ local function walkPath(path, shouldAbort)
 
         local wp = waypoints[i]
 
-        -- One jump per waypoint entry - gated further by forceJump's cooldown
         local wantJump = (wp.Action == Enum.PathWaypointAction.Jump)
         if (not wantJump) and i > 1 then
             local dy = wp.Position.Y - waypoints[i-1].Position.Y
@@ -846,7 +665,6 @@ local function walkPath(path, shouldAbort)
 
         hum:MoveTo(wp.Position)
 
-        -- Wait for MoveToFinished in a task so we can poll for abort / timeout
         local done, reached = false, false
         task.spawn(function()
             reached = hum.MoveToFinished:Wait()
@@ -859,7 +677,6 @@ local function walkPath(path, shouldAbort)
         while not done do
             if not State.running then State.currentPath = nil; return false end
             local now = tick()
-            -- Panic jump at 60% of timeout: if we're still stuck, maybe a hop clears it
             if (not triedPanicJump) and (now - t0) > (CONFIG.WAYPOINT_TIMEOUT * 0.6) then
                 triedPanicJump = true
                 forceJump(hum)
@@ -900,42 +717,36 @@ local function mainLoop()
             continue
         end
 
-        -- Lobby safe mode: don't chase decoration pickups in the lobby
         if CONFIG.LOBBY_SAFE_MODE and isInLobby() then
             setStatus("in lobby - paused (waiting for round)")
             task.wait(1.0)
             continue
         end
 
-        -- REAL IN-GAME BAG COUNT: read the actual displayed value from the
-        -- active Scoreboard. Much more reliable than our proximity guess.
-        -- Falls back to our internal count if the GUI label can't be found.
+        -- Sync local counter to real in-game bag value
         local bagNow = readBagCount()
         if bagNow then
             State.ownCollects = bagNow
         end
 
-        -- Round-end detection: coin list empty for N seconds = round over.
-        -- Reset internal state so a fresh round starts clean.
+        -- Round-end detection (coin list empty for N seconds)
         if #State.coins == 0 then
             State.emptyCoinsSince = State.emptyCoinsSince or tick()
             if tick() - State.emptyCoinsSince > (CONFIG.ROUND_END_EMPTY_SECONDS or 4) then
                 State.pendingOwn = {}
-                -- Don't manually zero ownCollects - the real bag will reset itself
             end
         else
             State.emptyCoinsSince = nil
         end
 
-        -- Personal cap: MM2 lets each player collect 50 coins per round.
-        -- Once hit, either auto-respawn (reset the counter) or idle.
+        -- Full bag: idle or auto-respawn
         if State.ownCollects >= (CONFIG.MAX_OWN_COLLECTS or 50) then
             if CONFIG.AUTO_RESPAWN_AT_CAP then
                 setStatus("cap hit - auto-respawning")
                 local _char, hum = getCharacter()
                 if hum then
                     pcall(function() hum.Health = 0 end)
-                    task.wait(2.0)  -- wait for respawn
+                    task.wait(2.0)
                 end
                 State.ownCollects = 0
                 State.pendingOwn  = {}
@@ -951,7 +762,6 @@ local function mainLoop()
         local _, _, hrp = getCharacter()
         local myPos = hrp.Position
 
-        -- Refresh coin list if empty
         if #State.coins == 0 then
             refreshCoins()
             if #State.coins == 0 then
@@ -972,9 +782,7 @@ local function mainLoop()
         State.currentTarget = target.instance
         setStatus("pathing to " .. target.instance.Name)
 
-        -- MOMENTUM BRIDGE: start walking toward the coin RIGHT NOW while we
-        -- wait for PathfindingService:ComputeAsync to return. This kills the
-        -- 50-200ms stand-still gap between coins that made movement stuttery.
+        -- Momentum bridge: start walking while we wait for ComputeAsync
         do
             local _, humPre = getCharacter()
             if humPre then humPre:MoveTo(target.position) end
@@ -991,10 +799,9 @@ local function mainLoop()
         local coinStart   = tick()
         local targetInst  = target.instance
         local originalPos = target.position
-        local collected   = false  -- did we bail because we touched it?
-        -- Abort callback: 4 reasons to bail a walk mid-path, all non-fatal
+        local collected   = false
+        -- Abort callback: bail mid-walk on target-gone, drift, touch, or much-closer coin
         local abort = function()
-            -- 1. Target gone
             if not (targetInst and targetInst.Parent) then
                 collected = true; return true
             end
@@ -1002,29 +809,20 @@ local function mainLoop()
             if not primary then
                 collected = true; return true
             end
-            -- 2. Target is in pickup animation (someone got it)
             if (primary.Position - originalPos).Magnitude > (CONFIG.COLLECTED_DRIFT_THRESHOLD or 3) then
                 return true
             end
             local _, _, hrpNow = getCharacter()
             if not hrpNow then return false end
-            -- 3. COLLECT-ON-PASS: we're close enough to the coin that we've
-            --    physically touched it (or will as we keep moving).
             local directDist = (primary.Position - hrpNow.Position).Magnitude
             if directDist < (CONFIG.COLLECTION_RADIUS or 5) then
-                -- Mark it as a pending-own NOW (not later in main loop) so if
-                -- DescendantRemoving fires immediately, we still get credit.
                 State.pendingOwn[targetInst] = tick() + 5.0
                 collected = true; return true
             end
-            -- 4. Opportunistic retarget: a NEW coin is dramatically closer
-            --    using LOS-adjusted distance (so wall-blocked coins don't win)
             local curEff = effectiveDistance(hrpNow.Position, primary.Position)
             local nearest = nearestCoin(hrpNow.Position)
             if nearest and nearest.instance ~= targetInst then
                 local newEff = effectiveDistance(hrpNow.Position, nearest.position)
-                -- Require the new target to be MUCH better (50% closer in LOS
-                -- terms). Prevents ping-pong between coins across walls.
                 if newEff < curEff * 0.5 then
                     return true
                 end
@@ -1035,33 +833,27 @@ local function mainLoop()
         local elapsed = tick() - coinStart
 
         if collected or reached then
-            -- Success: clear failure count, short blacklist, remember position
             State.failureCount[targetInst] = nil
             blacklistCoin(targetInst, CONFIG.JUST_COLLECTED_COOLDOWN or 1.2)
-            -- Record this spot so we don't re-chase a respawn here for ~6s
             table.insert(State.recentCollects, {
                 pos     = originalPos,
                 expires = tick() + 6.0,
             })
-            -- Register this as a pending OWN collect. If the game removes the
-            -- coin within 2s of us touching it, we get credit (not someone else).
             State.pendingOwn[targetInst] = tick() + 2.0
             if (CONFIG.INTER_COIN_WAIT or 0) > 0 then
                 task.wait(CONFIG.INTER_COIN_WAIT)
             end
         elseif elapsed > CONFIG.COIN_TIMEOUT then
-            -- Hard timeout: definitely unreachable, long blacklist
             State.failureCount[targetInst] = nil
             blacklistCoin(targetInst)
             setStatus("coin timeout, blacklisted")
         else
-            -- Walk failed (stuck, bailed early, etc.) - track consecutive fails
             local n = (State.failureCount[targetInst] or 0) + 1
             State.failureCount[targetInst] = n
             if n >= (CONFIG.MAX_FAIL_COUNT or 2) then
                 blacklistCoin(targetInst, CONFIG.REPEAT_FAIL_COOLDOWN or 45)
                 setStatus(("coin unreachable (x%d), parking it"):format(n))
-                State.failureCount[targetInst] = nil  -- reset after long blacklist
+                State.failureCount[targetInst] = nil
             else
                 blacklistCoin(targetInst, CONFIG.FIRST_FAIL_COOLDOWN or 4)
                 setStatus(("coin fail %d - short cooldown"):format(n))
@@ -1074,19 +866,16 @@ local function mainLoop()
 end
 
 ------------------------------------------------------------------------
--- ESP (coin boxes via Drawing API)
+-- ESP (coin boxes + path visualization via Drawing API)
 ------------------------------------------------------------------------
--- Uses executor's Drawing library - renders above GUIs, handles projection
--- via Camera:WorldToViewportPoint. Each visible coin gets a Square + optional
--- distance label. Skipped if Drawing isn't available on this executor.
 EspState = {
     enabled   = false,
-    boxes     = {},   -- [coinInstance] = { square = Drawing, label = Drawing }
+    boxes     = {},
     showLabel = true,
-    color     = Color3.fromRGB(255, 221, 51),  -- gold
+    color     = Color3.fromRGB(255, 221, 51),
     maxDist   = 500,
-    pathLines = {},   -- array of Drawing.new("Line") for the current path
-    pathViz   = true, -- separate toggle for the cyan path overlay
+    pathLines = {},
+    pathViz   = true,
 }
 
 local function hasDrawing()
@@ -1138,7 +927,6 @@ local function updatePathViz()
     end
     local cam = Workspace.CurrentCamera
     if not cam then return end
-    -- Draw segment between consecutive waypoints
     for i = 1, #wps - 1 do
         local a = cam:WorldToViewportPoint(wps[i].Position)
         local b = cam:WorldToViewportPoint(wps[i+1].Position)
@@ -1151,7 +939,6 @@ local function updatePathViz()
             ln.Visible = false
         end
     end
-    -- Hide any leftover lines from a longer previous path
     for i = #wps, #EspState.pathLines do
         if EspState.pathLines[i] then EspState.pathLines[i].Visible = false end
     end
@@ -1180,8 +967,6 @@ end
 
 local function updateEsp()
     if not EspState.enabled or not hasDrawing() then
-        -- Fully tear down any existing drawings so they can't linger on screen.
-        -- Cheaper than fighting a dict that might have stale entries.
         if next(EspState.boxes) then
             clearAllEsp()
         end
@@ -1193,7 +978,6 @@ local function updateEsp()
     local _, _, hrp = getCharacter()
     local myPos = hrp and hrp.Position or cam.CFrame.Position
 
-    -- Build a quick lookup for current coins
     local live = {}
     for _, c in ipairs(State.coins) do
         if c.instance and c.instance.Parent then
@@ -1201,21 +985,17 @@ local function updateEsp()
         end
     end
 
-    -- Remove stale drawings
     for inst in pairs(EspState.boxes) do
         if not live[inst] then
             removeEspFor(inst)
         end
     end
 
-    -- Update live ones
     local driftThresh = CONFIG.COLLECTED_DRIFT_THRESHOLD or 3
     for inst, c in pairs(live) do
         local pos = coinPosition(inst) or c.position
         if pos then
-            local dist = (pos - myPos).Magnitude
-            -- Drift-hide: if the coin has moved from where we first saw it,
-            -- it's in the pickup animation (floating up before despawn).
+            local dist  = (pos - myPos).Magnitude
             local drift = c.origin and (pos - c.origin).Magnitude or 0
             if drift > driftThresh then
                 local box = EspState.boxes[inst]
@@ -1233,7 +1013,6 @@ local function updateEsp()
                 local screenPos, onScreen = cam:WorldToViewportPoint(pos)
                 local box = ensureBoxFor(inst)
                 if onScreen and screenPos.Z > 0 then
-                    -- Scale box by distance (perspective)
                     local size = math.clamp(2200 / math.max(dist, 1), 14, 160)
                     box.square.Size     = Vector2.new(size, size)
                     box.square.Position = Vector2.new(screenPos.X - size/2, screenPos.Y - size/2)
@@ -1258,11 +1037,9 @@ end
 ------------------------------------------------------------------------
 -- Rayfield GUI
 ------------------------------------------------------------------------
--- Try local file first (fast, offline-safe), fall back to the sirius CDN.
 local Rayfield
 local function loadRayfield()
     if Rayfield then return Rayfield end
-    -- 1. Local file next to this script (requires executor `readfile` + `loadstring`)
     local localPath = "mm2 auto token collector/Rayfield.lua"
     if typeof(readfile) == "function" and typeof(isfile) == "function" and isfile(localPath) then
         local ok, mod = pcall(function()
@@ -1275,7 +1052,6 @@ local function loadRayfield()
         end
         warnf("local Rayfield load failed, falling back to CDN:", mod)
     end
-    -- 2. Remote (works on any executor with HttpGet enabled)
     local ok, mod = pcall(function()
         return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
     end)
@@ -1308,7 +1084,6 @@ local function updateGuiStatus()
                 State.currentTarget and State.currentTarget.Name or "-"))
         end
     end)
-    -- Swallow any Rayfield API quirks silently - don't spam console
 end
 
 local function buildGui()
@@ -1357,7 +1132,6 @@ local function buildGui()
             EspState.enabled = v
             if not v then clearAllEsp() end
             if v and #State.coins == 0 then
-                -- Make sure we have something to draw
                 State.mapRoot = findMapRoot()
                 refreshCoins()
             end
@@ -1380,9 +1154,6 @@ local function buildGui()
             if not v then clearPathLines() end
         end,
     })
-
-    -- Removed per request: Murderer Dodge, Lobby Safe Mode, Round-only toggles.
-    -- ROUND_ONLY is locked ON in CONFIG so lobby snowflakes stay ignored.
 
     Main:CreateToggle({
         Name = "Auto respawn at full bag",
@@ -1469,15 +1240,11 @@ function hookCoinRemoval()
     if State.connections.coinRemoved then
         State.connections.coinRemoved:Disconnect()
     end
-    -- Hook workspace-wide when scanning globally, otherwise just the map root
     local hookTarget = CONFIG.GLOBAL_COIN_SCAN and Workspace or State.mapRoot
     if not hookTarget then return end
     State.connections.coinRemoved = hookTarget.DescendantRemoving:Connect(function(inst)
-        State.failureCount[inst] = nil  -- clean up leak
-        -- Did WE collect this one?
-        -- A) Pending-own: we touched it recently (primary signal)
-        -- B) Proximity fallback: we're currently within 7 studs of the removal
-        --    position (covers cases where pending-own didn't register in time)
+        State.failureCount[inst] = nil
+        -- Ownership detect: pending-own (primary) or 7-stud proximity (fallback)
         local counted = false
         local pendExp = State.pendingOwn[inst]
         if pendExp and tick() < pendExp then
@@ -1541,7 +1308,6 @@ function AutoWalk.stats()
     }
 end
 
--- Recon helper - call from the console to sanity-check names
 function AutoWalk.probe()
     local map = findMapRoot()
     print("[AutoWalk.probe] map root:", map and map:GetFullName() or "<none>")
@@ -1574,7 +1340,6 @@ State.connections.renderStep = RunService.RenderStepped:Connect(function()
     updatePathViz()
 end)
 
--- Slower cadence for GUI text updates + periodic coin rescan (coins respawn)
 State.connections.heartbeat = RunService.Heartbeat:Connect(function()
     local now = tick()
     State._lastGuiTick = State._lastGuiTick or 0
@@ -1583,8 +1348,6 @@ State.connections.heartbeat = RunService.Heartbeat:Connect(function()
         State._lastGuiTick = now
         updateGuiStatus()
     end
-    -- Auto-rescan for new/respawned coins - only when ESP or Auto Collect is on,
-    -- otherwise we're wasting CPU scanning for nothing.
     if (EspState.enabled or State.running)
        and now - State._lastRescan > (CONFIG.AUTO_RESCAN_INTERVAL or 3) then
         State._lastRescan = now
@@ -1592,23 +1355,17 @@ State.connections.heartbeat = RunService.Heartbeat:Connect(function()
     end
 end)
 
--- Build the GUI (non-fatal if Rayfield can't load - hotkey + _G.AutoWalk still work)
 task.spawn(function()
     local ok, err = pcall(buildGui)
     if not ok then warnf("buildGui error:", err) end
 end)
 
 ------------------------------------------------------------------------
--- Cleanup function - kill EVERYTHING this script created. Registered on
--- _G so the top of the file (on next Run) can call it to tear us down
--- before building a fresh instance.
+-- Cleanup (registered on _G so re-run can tear the old instance down)
 ------------------------------------------------------------------------
 _G.MM2AutoToken_Cleanup = function()
-    -- Stop main loop first so it doesn't react to things disappearing
     State.running = false
 
-    -- Disconnect every connection we registered (handles both direct
-    -- RBXScriptConnection entries and nested { container = conn } tables)
     for _, conn in pairs(State.connections) do
         if typeof(conn) == "RBXScriptConnection" then
             pcall(function() conn:Disconnect() end)
@@ -1622,7 +1379,6 @@ _G.MM2AutoToken_Cleanup = function()
     end
     State.connections = {}
 
-    -- Destroy every ESP drawing
     for inst in pairs(EspState.boxes) do
         local box = EspState.boxes[inst]
         if box then
@@ -1632,13 +1388,11 @@ _G.MM2AutoToken_Cleanup = function()
     end
     EspState.boxes = {}
 
-    -- Destroy path visualization lines
     for _, ln in ipairs(EspState.pathLines) do
         pcall(function() ln:Remove() end)
     end
     EspState.pathLines = {}
 
-    -- Tear down Rayfield window if we built one
     if GuiRefs.rayfield then
         pcall(function()
             if GuiRefs.rayfield.Destroy then
@@ -1646,7 +1400,6 @@ _G.MM2AutoToken_Cleanup = function()
             end
         end)
     end
-    -- Belt & braces: also nuke any leftover ScreenGui named AutoWalkHUD
     local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if pg then
         for _, g in ipairs(pg:GetChildren()) do
