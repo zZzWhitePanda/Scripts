@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.26"
+local SCRIPT_VERSION = "1.27"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1681,8 +1681,12 @@ end
 local function findEmptiestServer()
     local minPlayers = getTargetMin()
 
+    -- sortOrder=2 (Desc) on this endpoint actually means "fewest players
+    -- first" because the API sorts by "fillLevel" descending (empty-first).
+    -- sortOrder=1 (Asc) packs you into near-full servers for matchmaking.
+    -- Numeric form avoids the string-rejection some clients see.
     local baseUrl = "https://games.roblox.com/v1/games/"
-        .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true"
+        .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true&sortOrder=2"
 
     -- Three tiers of "qualifying" - we prefer wide-open servers but
     -- fall back to anything with room if the preferred window is empty.
@@ -1698,9 +1702,18 @@ local function findEmptiestServer()
     -- MM2 can serve high-playing servers at the top of the listing, so
     -- paginate deep enough to find emptier ones. Via roproxy this is
     -- cheap - no rate limit.
-    for page = 1, 100 do
+    local pageDelay = 0.15
+    for page = 1, 60 do
         local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
-        local body, ferr = httpFetch(full)
+        local body, ferr
+        -- Up to 3 tries per page with exponential backoff on 429s.
+        for attempt = 1, 3 do
+            body, ferr = httpFetch(full)
+            if body then break end
+            -- Backoff and retry on any failure (usually 429)
+            task.wait(0.5 * attempt + 0.5)
+            pageDelay = math.min(pageDelay * 1.5, 1.2)
+        end
         if not body then
             if not firstErrLogged then
                 log(("Server hop: fetch failed p%d: %s"):format(
@@ -1745,7 +1758,7 @@ local function findEmptiestServer()
 
         cursor = decoded.nextPageCursor
         if not cursor then break end
-        task.wait(0.05)
+        task.wait(pageDelay)
     end
 
     local pool, tierName
