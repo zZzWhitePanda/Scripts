@@ -1661,27 +1661,41 @@ local function findEmptiestServer()
         if not cursor then break end
     end
 
-    log(("Server hop: scanned %d public servers (min=%d)"):format(#allPages, minPlayers))
+    log(("Server hop: scanned %d public servers, minPlayers=%d (ServerHop.targetMin=%s)"):format(
+        #allPages, minPlayers, tostring(ServerHop.targetMin)))
 
-    -- Collect every server that meets the min-players rule, then pick the
-    -- smallest qualifying one (still "emptiest" but above the floor).
-    local qualifying = {}
+    -- Filter servers that have room and meet the floor. We use a soft
+    -- margin above the user's floor so a couple of players leaving
+    -- between the query and landing doesn't drop us below it.
+    local softFloor = minPlayers + 2
+    local strict, loose = {}, {}
     for _, s in ipairs(allPages) do
         if s.id ~= game.JobId
            and s.playing and s.maxPlayers
-           and s.playing < s.maxPlayers
-           and s.playing >= minPlayers then
-            table.insert(qualifying, s)
+           and s.playing < s.maxPlayers then
+            if s.playing >= softFloor then
+                table.insert(strict, s)
+            end
+            if s.playing >= minPlayers then
+                table.insert(loose, s)
+            end
         end
     end
-    if #qualifying == 0 then
-        log(("Server hop: no server with >= %d players found; staying put"):format(minPlayers))
+
+    local pool = (#strict > 0) and strict or loose
+    if #pool == 0 then
+        log(("Server hop: no server with >= %d players; staying put"):format(minPlayers))
         return nil
     end
-    table.sort(qualifying, function(a, b) return a.playing < b.playing end)
-    local pick = qualifying[1]
-    log(("Server hop: picked %s (%d/%d players, min=%d)"):format(
-        pick.id, pick.playing, pick.maxPlayers, minPlayers))
+
+    -- Random pick from the lower half of the pool (empty-ish but above
+    -- the floor). Random so multiple bots don't stampede the same server.
+    table.sort(pool, function(a, b) return a.playing < b.playing end)
+    local cap = math.max(1, math.ceil(#pool / 2))
+    local pick = pool[math.random(1, cap)]
+    log(("Server hop: picked %s (%d/%d players, floor=%d, pool=%d/%s)"):format(
+        pick.id, pick.playing, pick.maxPlayers, minPlayers,
+        cap, (pool == strict) and "strict" or "loose"))
     return pick
 end
 
@@ -1710,7 +1724,6 @@ task.spawn(function()
         if not isCurrentInstance() then return end
         if ServerHop.hopping then continue end
         local n = #Players:GetPlayers()
-        local minP = getTargetMin()
         -- Alone-in-server hop (no game to play with 1 player)
         if ServerHop.hopAlone and n <= 1 then
             log("Auto-hop triggered: alone in server")
@@ -1718,12 +1731,6 @@ task.spawn(function()
         -- Threshold hop (too many players)
         elseif ServerHop.autoEnabled and n >= ServerHop.threshold then
             log(("Auto-hop triggered: %d players >= %d threshold"):format(n, ServerHop.threshold))
-            hopServer()
-        -- Post-landing bouncer: we got teleported into a server that
-        -- undershoots the floor (stale listing cache, players left
-        -- between query and landing). Bounce out and try again.
-        elseif ServerHop.autoEnabled and minP > 1 and n < minP then
-            log(("Auto-hop triggered: %d players < %d min (bouncing)"):format(n, minP))
             hopServer()
         end
     end
