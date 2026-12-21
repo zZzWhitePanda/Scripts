@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.31"
+local SCRIPT_VERSION = "1.32"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -33,12 +33,24 @@ end
 -- when a second copy injects (race condition on server-hop + auto-exec),
 -- so we can't rely on it. Kill any Rayfield directly.
 local function killStrayGuis()
+    -- Hunt for any ScreenGui that looks like one of ours - name match OR
+    -- a child TextLabel whose text starts with "MM2 Legit Auto Farm"
+    -- (catches Rayfield windows that got renamed at runtime).
     local function wipe(parent)
         if not parent then return end
         for _, g in ipairs(parent:GetChildren()) do
+            local kill = false
             if g.Name == "Rayfield" or g.Name == "AutoWalkHUD" then
-                pcall(function() g:Destroy() end)
+                kill = true
+            elseif g:IsA("ScreenGui") then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Text
+                       and d.Text:find("MM2 Legit Auto Farm", 1, true) then
+                        kill = true; break
+                    end
+                end
             end
+            if kill then pcall(function() g:Destroy() end) end
         end
     end
     pcall(function() wipe(game:GetService("CoreGui")) end)
@@ -2097,6 +2109,24 @@ local function buildGui()
             safeNotify({ Title = "Blacklist", Content = "Cleared", Duration = 2 })
         end,
     })
+    Debug:CreateButton({
+        Name = "Eject script (full uninstall)",
+        Callback = function()
+            safeNotify({ Title = "Eject", Content = "Shutting down...", Duration = 2 })
+            task.spawn(function()
+                task.wait(0.2)
+                if _G.MM2AutoToken_Cleanup then
+                    pcall(_G.MM2AutoToken_Cleanup)
+                end
+                -- Belt-and-braces: nuke stale Rayfield windows and null
+                -- the instance token in case cleanup missed something.
+                pcall(killStrayGuis)
+                _G.MM2AutoToken_Instance = nil
+                _G.MM2AutoToken_Cleanup = nil
+                _G.AutoWalk = nil
+            end)
+        end,
+    })
 
     GuiRefs.window = Window
     GuiRefs.rayfield = rf
@@ -2317,16 +2347,12 @@ _G.MM2AutoToken_Cleanup = function()
             end
         end)
     end
-    local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if pg then
-        for _, g in ipairs(pg:GetChildren()) do
-            if g.Name == "Rayfield" or g.Name == "AutoWalkHUD" then
-                pcall(function() g:Destroy() end)
-            end
-        end
-    end
+    -- Use the same aggressive stray-wipe we run at startup so any
+    -- duplicate Rayfield window (race from double-inject) actually dies.
+    pcall(killStrayGuis)
 
     _G.AutoWalk = nil
+    _G.MM2AutoToken_Instance = nil  -- any surviving loops will self-exit
     print("[AutoWalk] previous instance cleaned up")
 end
 
