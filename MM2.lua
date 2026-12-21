@@ -1451,6 +1451,33 @@ task.spawn(function()
     applyMovement()
 end)
 
+-- Climbing-stuck watchdog: if humanoid stays in Climbing state longer than
+-- 3 seconds, forcibly exit it and jump off (handles weird climbable geometry
+-- beyond trusses - some map objects can trigger the climb state too).
+task.spawn(function()
+    local climbingSince = nil
+    while true do
+        task.wait(0.5)
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if hum:GetState() == Enum.HumanoidStateType.Climbing then
+                climbingSince = climbingSince or tick()
+                if tick() - climbingSince > 3 then
+                    pcall(function()
+                        hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
+                        hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                        hum.Jump = true
+                    end)
+                    climbingSince = nil
+                end
+            else
+                climbingSince = nil
+            end
+        end
+    end
+end)
+
 ------------------------------------------------------------------------
 -- Anti-AFK
 ------------------------------------------------------------------------
