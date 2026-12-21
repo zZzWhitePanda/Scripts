@@ -1563,10 +1563,11 @@ end
 local function findEmptiestServer()
     local url = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+    local minPlayers = ServerHop.targetMin or 1
+    local allPages = {}
+
+    -- Pull up to 10 pages once; filter in-memory so fallback doesn't re-fetch.
     local cursor
-    local minPlayers = ServerHop.targetMin or 2
-    local hopCap     = (ServerHop.threshold or 12) - 1 -- don't land in a server already past our hop threshold
-    -- First pass: honor the minimum-players rule.
     for _ = 1, 10 do
         local full = url .. (cursor and ("&cursor=" .. cursor) or "")
         local ok, raw = pcall(function() return game:HttpGet(full) end)
@@ -1575,35 +1576,30 @@ local function findEmptiestServer()
         local ok2 = pcall(function() decoded = HttpService:JSONDecode(raw) end)
         if not ok2 or not decoded or not decoded.data then break end
         for _, s in ipairs(decoded.data) do
-            if s.id ~= game.JobId
-               and s.playing and s.maxPlayers
-               and s.playing < s.maxPlayers
-               and s.playing >= minPlayers
-               and s.playing <= hopCap then
-                return s
-            end
+            table.insert(allPages, s)
         end
         cursor = decoded.nextPageCursor
         if not cursor then break end
     end
-    -- Fallback: no server met the minimum, grab anything with room.
-    cursor = nil
-    for _ = 1, 10 do
-        local full = url .. (cursor and ("&cursor=" .. cursor) or "")
-        local ok, raw = pcall(function() return game:HttpGet(full) end)
-        if not ok then return nil end
-        local decoded
-        local ok2 = pcall(function() decoded = HttpService:JSONDecode(raw) end)
-        if not ok2 or not decoded or not decoded.data then return nil end
-        for _, s in ipairs(decoded.data) do
-            if s.id ~= game.JobId
-               and s.playing and s.maxPlayers
-               and s.playing < s.maxPlayers then
-                return s
-            end
+
+    log(("Server hop: scanned %d public servers (min=%d)"):format(#allPages, minPlayers))
+
+    -- Prefer servers that meet the min-players rule
+    for _, s in ipairs(allPages) do
+        if s.id ~= game.JobId
+           and s.playing and s.maxPlayers
+           and s.playing < s.maxPlayers
+           and s.playing >= minPlayers then
+            return s
         end
-        cursor = decoded.nextPageCursor
-        if not cursor then break end
+    end
+    -- Fallback: any server with room
+    for _, s in ipairs(allPages) do
+        if s.id ~= game.JobId
+           and s.playing and s.maxPlayers
+           and s.playing < s.maxPlayers then
+            return s
+        end
     end
     return nil
 end
