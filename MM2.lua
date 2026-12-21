@@ -1096,6 +1096,141 @@ end
 
 local GuiRefs = {}
 
+------------------------------------------------------------------------
+-- Player ESP (murderer / sheriff / all)
+------------------------------------------------------------------------
+local PlayerEsp = {
+    mode     = "off",   -- "off" | "ms" | "all"
+    useNames = true,
+}
+
+local function clearPlayerEsp()
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not gui then return end
+    for _, v in ipairs(gui:GetChildren()) do
+        if v.Name == "mm2_tracker" and v:IsA("BillboardGui") then
+            v:Destroy()
+        end
+    end
+end
+
+local function makeTracker(head, label, r, g, b)
+    if not head or not head.Parent then return end
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not gui then return end
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "mm2_tracker"
+    bb.Adornee = head
+    bb.AlwaysOnTop = true
+    bb.Size = UDim2.new(0, 5, 0, 5)
+    bb.StudsOffset = Vector3.new(0, 1, 0)
+    bb.ExtentsOffset = Vector3.new(0, 1, 0)
+    local frame = Instance.new("Frame", bb)
+    frame.BackgroundColor3 = Color3.new(r, g, b)
+    frame.BackgroundTransparency = 0.3
+    frame.Size = UDim2.new(1, 0, 1, 0)
+    frame.BorderSizePixel = 0
+    local txt = Instance.new("TextLabel", bb)
+    txt.BackgroundTransparency = 1
+    txt.Position = UDim2.new(0, 0, 0, -35)
+    txt.Size = UDim2.new(1, 0, 10, 0)
+    txt.Text = label or "?"
+    txt.Font = Enum.Font.ArialBold
+    txt.TextSize = 14
+    txt.TextColor3 = Color3.new(r, g, b)
+    txt.TextStrokeTransparency = 0.5
+    bb.Parent = gui
+end
+
+local function roleOf(plr)
+    local char = plr.Character
+    local bp   = plr:FindFirstChildOfClass("Backpack")
+    local function has(name, holder)
+        if not holder then return false end
+        for _, c in ipairs(holder:GetChildren()) do
+            if c.Name == name then return true end
+        end
+        return false
+    end
+    if has("Knife", char) or has("Knife", bp) then return "murderer" end
+    if has("Gun", char) or has("Gun", bp) or has("Revolver", char) or has("Revolver", bp) then
+        return "sheriff"
+    end
+    return "innocent"
+end
+
+local function refreshPlayerEsp()
+    clearPlayerEsp()
+    if PlayerEsp.mode == "off" then return end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local head = p.Character:FindFirstChild("Head")
+            if head then
+                local role = roleOf(p)
+                local label = PlayerEsp.useNames and p.Name or
+                    (role == "murderer" and "Murderer"
+                     or role == "sheriff" and "Sheriff"
+                     or "Innocent")
+                if PlayerEsp.mode == "ms" then
+                    if role == "murderer" then
+                        makeTracker(head, label, 1, 0, 0)
+                    elseif role == "sheriff" then
+                        makeTracker(head, label, 0, 0.4, 1)
+                    end
+                elseif PlayerEsp.mode == "all" then
+                    if role == "murderer" then
+                        makeTracker(head, label, 1, 0, 0)
+                    elseif role == "sheriff" then
+                        makeTracker(head, label, 0, 0.4, 1)
+                    else
+                        makeTracker(head, label, 0, 1, 0)
+                    end
+                end
+            end
+        end
+    end
+end
+
+------------------------------------------------------------------------
+-- Noclip
+------------------------------------------------------------------------
+local NoclipState = { enabled = false }
+
+task.spawn(function()
+    while true do
+        if NoclipState.enabled then
+            local char = LocalPlayer.Character
+            if char then
+                for _, part in ipairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") and part.CanCollide then
+                        pcall(function() part.CanCollide = false end)
+                    end
+                end
+            end
+        end
+        RunService.Stepped:Wait()
+    end
+end)
+
+------------------------------------------------------------------------
+-- Walkspeed / JumpPower
+------------------------------------------------------------------------
+local Movement = { walkSpeed = 16, jumpPower = 50 }
+
+local function applyMovement()
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    pcall(function() hum.WalkSpeed  = Movement.walkSpeed end)
+    pcall(function() hum.JumpPower  = Movement.jumpPower end)
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    applyMovement()
+end)
+
 local function pollRoundAndCoins()
     local mapNow
     pcall(function() mapNow = findMapRoot() end)
@@ -1241,6 +1376,95 @@ local function buildGui()
             State.roundsPlayed = 0
             State.sessionStart = tick()
             safeNotify({ Title = "Stats", Content = "Reset", Duration = 2 })
+        end,
+    })
+
+    local Players_ = Window:CreateTab("Players", 4483362458)
+
+    Players_:CreateToggle({
+        Name = "Murderer / Sheriff ESP",
+        CurrentValue = false,
+        Flag = "MSEsp",
+        Callback = function(v)
+            if v then
+                PlayerEsp.mode = "ms"
+                refreshPlayerEsp()
+            elseif PlayerEsp.mode == "ms" then
+                PlayerEsp.mode = "off"
+                clearPlayerEsp()
+            end
+        end,
+    })
+    Players_:CreateToggle({
+        Name = "All Players ESP",
+        CurrentValue = false,
+        Flag = "AllEsp",
+        Callback = function(v)
+            if v then
+                PlayerEsp.mode = "all"
+                refreshPlayerEsp()
+            elseif PlayerEsp.mode == "all" then
+                PlayerEsp.mode = "off"
+                clearPlayerEsp()
+            end
+        end,
+    })
+    Players_:CreateToggle({
+        Name = "Show real usernames",
+        CurrentValue = true,
+        Flag = "EspNames",
+        Callback = function(v)
+            PlayerEsp.useNames = v
+            if PlayerEsp.mode ~= "off" then refreshPlayerEsp() end
+        end,
+    })
+    Players_:CreateButton({
+        Name = "Refresh player ESP",
+        Callback = function()
+            pcall(refreshPlayerEsp)
+            safeNotify({ Title = "ESP", Content = "Refreshed", Duration = 2 })
+        end,
+    })
+
+    local Move = Window:CreateTab("Movement", 4483362458)
+
+    Move:CreateToggle({
+        Name = "Noclip (walk through walls)",
+        CurrentValue = false,
+        Flag = "Noclip",
+        Callback = function(v) NoclipState.enabled = v end,
+    })
+    Move:CreateSlider({
+        Name = "Walk speed",
+        Range = { 16, 150 },
+        Increment = 1,
+        Suffix = "",
+        CurrentValue = Movement.walkSpeed,
+        Flag = "WalkSpeed",
+        Callback = function(v)
+            Movement.walkSpeed = v
+            applyMovement()
+        end,
+    })
+    Move:CreateSlider({
+        Name = "Jump power",
+        Range = { 50, 300 },
+        Increment = 5,
+        Suffix = "",
+        CurrentValue = Movement.jumpPower,
+        Flag = "JumpPower",
+        Callback = function(v)
+            Movement.jumpPower = v
+            applyMovement()
+        end,
+    })
+    Move:CreateButton({
+        Name = "Reset to default (16 / 50)",
+        Callback = function()
+            Movement.walkSpeed = 16
+            Movement.jumpPower = 50
+            applyMovement()
+            safeNotify({ Title = "Movement", Content = "Reset", Duration = 2 })
         end,
     })
 
@@ -1442,6 +1666,11 @@ State.connections.heartbeat = RunService.Heartbeat:Connect(function()
         State._lastRescan = now
         pcall(refreshCoins)
     end
+    State._lastPlayerEsp = State._lastPlayerEsp or 0
+    if PlayerEsp.mode ~= "off" and now - State._lastPlayerEsp > 1.0 then
+        State._lastPlayerEsp = now
+        pcall(refreshPlayerEsp)
+    end
 end)
 
 task.spawn(function()
@@ -1481,6 +1710,9 @@ _G.MM2AutoToken_Cleanup = function()
         pcall(function() ln:Remove() end)
     end
     EspState.pathLines = {}
+
+    pcall(clearPlayerEsp)
+    NoclipState.enabled = false
 
     if GuiRefs.rayfield then
         pcall(function()
