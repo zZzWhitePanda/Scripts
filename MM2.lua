@@ -1511,9 +1511,10 @@ local TeleportService = game:GetService("TeleportService")
 local HttpService     = game:GetService("HttpService")
 
 local ServerHop = {
-    autoEnabled = false,
-    threshold   = 8,
-    hopping     = false,
+    autoEnabled  = false,
+    threshold    = 8,
+    targetMin    = 2,  -- Hop into servers with at least this many players (avoid empty bot-farm servers)
+    hopping      = false,
 }
 
 local LOADSTRING_SRC = [[loadstring(game:HttpGet("https://raw.githubusercontent.com/zZzWhitePanda/Scripts/main/MM2.lua?t="..tick()))()]]
@@ -1532,6 +1533,30 @@ local function findEmptiestServer()
     local url = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
     local cursor
+    local minPlayers = ServerHop.targetMin or 2
+    local hopCap     = (ServerHop.threshold or 12) - 1 -- don't land in a server already past our hop threshold
+    -- First pass: honor the minimum-players rule.
+    for _ = 1, 10 do
+        local full = url .. (cursor and ("&cursor=" .. cursor) or "")
+        local ok, raw = pcall(function() return game:HttpGet(full) end)
+        if not ok then break end
+        local decoded
+        local ok2 = pcall(function() decoded = HttpService:JSONDecode(raw) end)
+        if not ok2 or not decoded or not decoded.data then break end
+        for _, s in ipairs(decoded.data) do
+            if s.id ~= game.JobId
+               and s.playing and s.maxPlayers
+               and s.playing < s.maxPlayers
+               and s.playing >= minPlayers
+               and s.playing <= hopCap then
+                return s
+            end
+        end
+        cursor = decoded.nextPageCursor
+        if not cursor then break end
+    end
+    -- Fallback: no server met the minimum, grab anything with room.
+    cursor = nil
     for _ = 1, 10 do
         local full = url .. (cursor and ("&cursor=" .. cursor) or "")
         local ok, raw = pcall(function() return game:HttpGet(full) end)
@@ -1868,13 +1893,23 @@ local function buildGui()
     })
     Server:CreateSlider({
         Name = "Hop when players >=",
-        Range = { 2, 15 },
+        Range = { 2, 12 },
         Increment = 1,
         Suffix = " players",
         CurrentValue = ServerHop.threshold,
         Flag = "HopThreshold",
         Callback = function(v) ServerHop.threshold = v end,
     })
+    Server:CreateSlider({
+        Name = "Target server min players (avoid bot farms)",
+        Range = { 1, 11 },
+        Increment = 1,
+        Suffix = " players",
+        CurrentValue = ServerHop.targetMin,
+        Flag = "TargetMinPlayers",
+        Callback = function(v) ServerHop.targetMin = v end,
+    })
+
     local Debug = Window:CreateTab("Debug", 4483362458)
 
     GuiRefs.coinsLabel  = Debug:CreateLabel("Coins known: 0")
