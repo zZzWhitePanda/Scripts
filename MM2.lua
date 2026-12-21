@@ -16,6 +16,15 @@ if _G.MM2AutoToken_Cleanup then
     _G.MM2AutoToken_Cleanup = nil
 end
 
+-- Instance token: every background loop checks this against the global.
+-- When a newer script loads, the global is overwritten, so older loops
+-- see a mismatch and terminate themselves (survives cleanup races).
+local MY_INSTANCE = tick() .. "-" .. math.random(1, 1e9)
+_G.MM2AutoToken_Instance = MY_INSTANCE
+local function isCurrentInstance()
+    return _G.MM2AutoToken_Instance == MY_INSTANCE
+end
+
 ------------------------------------------------------------------------
 -- Services
 ------------------------------------------------------------------------
@@ -865,6 +874,7 @@ end
 local function mainLoop()
     setStatus("farming")
     while State.running do
+        if not isCurrentInstance() then State.running = false; return end
         if not characterAlive() then
             setStatus("waiting to spawn")
             task.wait(0.5)
@@ -1400,6 +1410,7 @@ local NoclipState = { enabled = false }
 
 task.spawn(function()
     while true do
+        if not isCurrentInstance() then return end
         if NoclipState.enabled then
             local char = LocalPlayer.Character
             if char then
@@ -1458,6 +1469,7 @@ task.spawn(function()
     local climbingSince = nil
     while true do
         task.wait(0.5)
+        if not isCurrentInstance() then return end
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if hum then
@@ -1495,6 +1507,7 @@ end)
 task.spawn(function()
     while true do
         task.wait(15)
+        if not isCurrentInstance() then return end
         if AntiAfk.enabled then
             pcall(function()
                 VirtualUser:CaptureController()
@@ -1599,6 +1612,7 @@ end
 task.spawn(function()
     while true do
         task.wait(5)
+        if not isCurrentInstance() then return end
         if ServerHop.autoEnabled and not ServerHop.hopping then
             local n = #Players:GetPlayers()
             if n >= ServerHop.threshold then
@@ -1738,25 +1752,10 @@ local function buildGui()
     })
 
     Main:CreateToggle({
-        Name = "Auto-skip gamemode (reset into lobby)",
+        Name = "Auto skip 6v6 gamemode",
         CurrentValue = CONFIG.SKIP_GAMEMODE_ENABLED,
         Flag = "SkipGamemode",
         Callback = function(v) CONFIG.SKIP_GAMEMODE_ENABLED = v end,
-    })
-    Main:CreateInput({
-        Name = "Skip if map name contains (comma-separated)",
-        PlaceholderText = "6v6, Snowglobe, ...",
-        CurrentValue = table.concat(CONFIG.SKIP_GAMEMODE_PATTERNS or {}, ", "),
-        RemoveTextAfterFocusLost = false,
-        Flag = "SkipGamemodePatterns",
-        Callback = function(txt)
-            local list = {}
-            for s in string.gmatch(txt or "", "([^,]+)") do
-                local trimmed = s:match("^%s*(.-)%s*$")
-                if trimmed ~= "" then table.insert(list, trimmed) end
-            end
-            CONFIG.SKIP_GAMEMODE_PATTERNS = list
-        end,
     })
 
     local Stats = Window:CreateTab("Stats", 4483362458)
@@ -2097,11 +2096,13 @@ State.connections.input = UserInputService.InputBegan:Connect(function(input, pr
 end)
 
 State.connections.renderStep = RunService.RenderStepped:Connect(function()
+    if not isCurrentInstance() then return end
     updateEsp()
     updatePathViz()
 end)
 
 State.connections.heartbeat = RunService.Heartbeat:Connect(function()
+    if not isCurrentInstance() then return end
     local now = tick()
     State._lastGuiTick = State._lastGuiTick or 0
     State._lastRescan  = State._lastRescan  or 0
