@@ -1,6 +1,8 @@
 --!nocheck
 -- MM2 Legit Auto Farm
 
+local SCRIPT_VERSION = "v1"
+
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
 ------------------------------------------------------------------------
@@ -1835,6 +1837,7 @@ local function buildGui()
         pcall(function() rf:Notify(args) end)
     end
 
+    Main:CreateLabel("Script version: " .. SCRIPT_VERSION)
     GuiRefs.statusLabel = Main:CreateLabel("Status: idle")
 
     Main:CreateToggle({
