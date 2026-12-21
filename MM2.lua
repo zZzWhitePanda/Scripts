@@ -1642,23 +1642,34 @@ local function findEmptiestServer()
     local minPlayers = getTargetMin()
     local softFloor  = minPlayers + 2
 
-    -- Desc = highest-player servers first, which is where any server
-    -- that meets our floor lives. Asc was giving us 300 pages of
-    -- 0-1-player ghost servers before the cursor ran out.
+    -- Roblox rejects sortOrder=Desc on this endpoint (400) which was
+    -- making every HttpGet pcall fail silently and leave scanned=0.
+    -- Drop sortOrder entirely and paginate deeper instead.
     local baseUrl = "https://games.roblox.com/v1/games/"
-        .. game.PlaceId .. "/servers/Public?sortOrder=Desc&limit=100"
+        .. game.PlaceId .. "/servers/Public?limit=100"
 
     local strict, loose = {}, {}
     local scanned = 0
+    local httpErrs = 0
     local cursor
 
-    -- Scan up to 25 pages; bail as soon as we have a healthy strict pool.
-    for page = 1, 25 do
+    -- Scan up to 50 pages; bail as soon as strict pool is healthy.
+    for page = 1, 50 do
         local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
-        local ok, raw = pcall(function() return game:HttpGet(full) end)
-        if not ok then break end
+        local ok, rawOrErr = pcall(function() return game:HttpGet(full) end)
+        if not ok then
+            httpErrs = httpErrs + 1
+            if httpErrs == 1 then
+                log(("Server hop: HttpGet failed on page %d: %s"):format(
+                    page, tostring(rawOrErr):sub(1, 120)))
+            end
+            -- One retry after a brief pause
+            task.wait(0.3)
+            ok, rawOrErr = pcall(function() return game:HttpGet(full) end)
+            if not ok then break end
+        end
         local decoded
-        local ok2 = pcall(function() decoded = HttpService:JSONDecode(raw) end)
+        local ok2 = pcall(function() decoded = HttpService:JSONDecode(rawOrErr) end)
         if not ok2 or not decoded or not decoded.data then break end
 
         for _, s in ipairs(decoded.data) do
@@ -1675,12 +1686,11 @@ local function findEmptiestServer()
             end
         end
 
-        -- Enough candidates? stop early so we don't paginate forever.
+        -- Enough candidates? stop early.
         if #strict >= 30 then break end
 
         cursor = decoded.nextPageCursor
         if not cursor then break end
-        -- Soft pacing so we don't rate-limit ourselves.
         task.wait(0.05)
     end
 
