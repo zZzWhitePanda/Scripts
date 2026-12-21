@@ -1575,10 +1575,19 @@ end
 local function findEmptiestServer()
     local url = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+
+    -- Pull the live value straight from the Rayfield flag at hop time so a
+    -- config restore that didn't fire the slider callback can't leave us
+    -- running on the default.
+    local rf = GuiRefs.rayfield
+    if rf and rf.Flags and rf.Flags.TargetMinPlayers
+       and rf.Flags.TargetMinPlayers.CurrentValue then
+        ServerHop.targetMin = rf.Flags.TargetMinPlayers.CurrentValue
+    end
     local minPlayers = ServerHop.targetMin or 1
     local allPages = {}
 
-    -- Pull up to 10 pages once; filter in-memory so fallback doesn't re-fetch.
+    -- Pull up to 10 pages once; filter in-memory so retry doesn't re-fetch.
     local cursor
     for _ = 1, 10 do
         local full = url .. (cursor and ("&cursor=" .. cursor) or "")
@@ -1596,24 +1605,26 @@ local function findEmptiestServer()
 
     log(("Server hop: scanned %d public servers (min=%d)"):format(#allPages, minPlayers))
 
-    -- Prefer servers that meet the min-players rule
+    -- Collect every server that meets the min-players rule, then pick the
+    -- smallest qualifying one (still "emptiest" but above the floor).
+    local qualifying = {}
     for _, s in ipairs(allPages) do
         if s.id ~= game.JobId
            and s.playing and s.maxPlayers
            and s.playing < s.maxPlayers
            and s.playing >= minPlayers then
-            return s
+            table.insert(qualifying, s)
         end
     end
-    -- Fallback: any server with room
-    for _, s in ipairs(allPages) do
-        if s.id ~= game.JobId
-           and s.playing and s.maxPlayers
-           and s.playing < s.maxPlayers then
-            return s
-        end
+    if #qualifying == 0 then
+        log(("Server hop: no server with >= %d players found; staying put"):format(minPlayers))
+        return nil
     end
-    return nil
+    table.sort(qualifying, function(a, b) return a.playing < b.playing end)
+    local pick = qualifying[1]
+    log(("Server hop: picked %s (%d/%d players, min=%d)"):format(
+        pick.id, pick.playing, pick.maxPlayers, minPlayers))
+    return pick
 end
 
 local function hopServer()
@@ -2019,6 +2030,19 @@ local function buildGui()
     task.wait(1.0)
     pcall(function()
         if rf.LoadConfiguration then rf:LoadConfiguration() end
+    end)
+    -- Rayfield's LoadConfiguration restores CurrentValue but doesn't reliably
+    -- fire each element's Callback, so internal state (ServerHop.targetMin,
+    -- Movement.walkSpeed, etc.) can stay on defaults even though the UI shows
+    -- the saved value. Fire every callback once with the restored value.
+    pcall(function()
+        if not rf.Flags then return end
+        for _, flag in pairs(rf.Flags) do
+            if type(flag) == "table" and type(flag.Callback) == "function"
+               and flag.CurrentValue ~= nil then
+                pcall(flag.Callback, flag.CurrentValue)
+            end
+        end
     end)
 end
 
