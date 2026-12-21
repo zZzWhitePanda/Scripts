@@ -576,17 +576,30 @@ local function hasLineOfSight(fromPos, targetPos)
 end
 
 local LOS_BLOCKED_MULT = 2.2
+local Y_FLOOR_THRESHOLD = 6    -- studs of Y diff that count as "different floor"
+local Y_FLOOR_PENALTY   = 4.0  -- added effective studs per Y stud of difference
+
 local function effectiveDistance(fromPos, coinPos)
     local direct = (coinPos - fromPos).Magnitude
-    if direct < (CONFIG.LOS_SKIP_DISTANCE or 15) then
+
+    -- Vertical penalty: coins on a higher/lower floor need stairs/ramps,
+    -- so the real walk distance is MUCH longer than straight-line.
+    local yDelta = math.abs(coinPos.Y - fromPos.Y)
+    local yPenalty = 0
+    if yDelta > Y_FLOOR_THRESHOLD then
+        yPenalty = (yDelta - Y_FLOOR_THRESHOLD) * Y_FLOOR_PENALTY
+    end
+
+    if direct < (CONFIG.LOS_SKIP_DISTANCE or 15) and yDelta <= Y_FLOOR_THRESHOLD then
         return direct
     end
+
     local fromEye = fromPos + Vector3.new(0, 2, 0)
     local toEye   = coinPos + Vector3.new(0, 1, 0)
     if hasLineOfSight(fromEye, toEye) then
-        return direct
+        return direct + yPenalty
     end
-    return direct * LOS_BLOCKED_MULT
+    return direct * LOS_BLOCKED_MULT + yPenalty
 end
 
 ------------------------------------------------------------------------
@@ -676,7 +689,8 @@ local function nearestCoin(fromPos)
                 c.position = pos
                 local direct = (pos - fromPos).Magnitude
                 if direct <= maxTrack then
-                    if direct < PROXIMITY_WIN_RADIUS then
+                    local yDelta = math.abs(pos.Y - fromPos.Y)
+                    if direct < PROXIMITY_WIN_RADIUS and yDelta <= 6 then
                         if (not proxDist) or direct < proxDist then
                             proxBest, proxDist = c, direct
                         end
