@@ -1639,48 +1639,53 @@ local function getTargetMin()
 end
 
 local function findEmptiestServer()
-    local url = "https://games.roblox.com/v1/games/"
-        .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
-
     local minPlayers = getTargetMin()
-    local allPages = {}
+    local softFloor  = minPlayers + 2
 
-    -- Pull up to 10 pages once; filter in-memory so retry doesn't re-fetch.
+    -- Desc = highest-player servers first, which is where any server
+    -- that meets our floor lives. Asc was giving us 300 pages of
+    -- 0-1-player ghost servers before the cursor ran out.
+    local baseUrl = "https://games.roblox.com/v1/games/"
+        .. game.PlaceId .. "/servers/Public?sortOrder=Desc&limit=100"
+
+    local strict, loose = {}, {}
+    local scanned = 0
     local cursor
-    for _ = 1, 10 do
-        local full = url .. (cursor and ("&cursor=" .. cursor) or "")
+
+    -- Scan up to 25 pages; bail as soon as we have a healthy strict pool.
+    for page = 1, 25 do
+        local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
         local ok, raw = pcall(function() return game:HttpGet(full) end)
         if not ok then break end
         local decoded
         local ok2 = pcall(function() decoded = HttpService:JSONDecode(raw) end)
         if not ok2 or not decoded or not decoded.data then break end
+
         for _, s in ipairs(decoded.data) do
-            table.insert(allPages, s)
+            scanned = scanned + 1
+            if s.id ~= game.JobId
+               and s.playing and s.maxPlayers
+               and s.playing < s.maxPlayers then
+                if s.playing >= softFloor then
+                    table.insert(strict, s)
+                end
+                if s.playing >= minPlayers then
+                    table.insert(loose, s)
+                end
+            end
         end
+
+        -- Enough candidates? stop early so we don't paginate forever.
+        if #strict >= 30 then break end
+
         cursor = decoded.nextPageCursor
         if not cursor then break end
+        -- Soft pacing so we don't rate-limit ourselves.
+        task.wait(0.05)
     end
 
-    log(("Server hop: scanned %d public servers, minPlayers=%d (ServerHop.targetMin=%s)"):format(
-        #allPages, minPlayers, tostring(ServerHop.targetMin)))
-
-    -- Filter servers that have room and meet the floor. We use a soft
-    -- margin above the user's floor so a couple of players leaving
-    -- between the query and landing doesn't drop us below it.
-    local softFloor = minPlayers + 2
-    local strict, loose = {}, {}
-    for _, s in ipairs(allPages) do
-        if s.id ~= game.JobId
-           and s.playing and s.maxPlayers
-           and s.playing < s.maxPlayers then
-            if s.playing >= softFloor then
-                table.insert(strict, s)
-            end
-            if s.playing >= minPlayers then
-                table.insert(loose, s)
-            end
-        end
-    end
+    log(("Server hop: scanned %d servers, minPlayers=%d (targetMin=%s), strict=%d loose=%d"):format(
+        scanned, minPlayers, tostring(ServerHop.targetMin), #strict, #loose))
 
     local pool = (#strict > 0) and strict or loose
     if #pool == 0 then
@@ -1688,14 +1693,15 @@ local function findEmptiestServer()
         return nil
     end
 
-    -- Random pick from the lower half of the pool (empty-ish but above
-    -- the floor). Random so multiple bots don't stampede the same server.
+    -- Sort ascending so we pick from the SMALLEST end of the qualifying
+    -- pool (empty-ish but above the floor). Random choice from the
+    -- bottom half spreads multiple bots instead of stampeding one server.
     table.sort(pool, function(a, b) return a.playing < b.playing end)
     local cap = math.max(1, math.ceil(#pool / 2))
     local pick = pool[math.random(1, cap)]
-    log(("Server hop: picked %s (%d/%d players, floor=%d, pool=%d/%s)"):format(
+    log(("Server hop: picked %s (%d/%d players, floor=%d, pool=%s %d)"):format(
         pick.id, pick.playing, pick.maxPlayers, minPlayers,
-        cap, (pool == strict) and "strict" or "loose"))
+        (pool == strict) and "strict" or "loose", cap))
     return pick
 end
 
