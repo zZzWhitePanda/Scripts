@@ -25,6 +25,24 @@ local function isCurrentInstance()
     return _G.MM2AutoToken_Instance == MY_INSTANCE
 end
 
+-- Hard GUI wipe at startup: cleanup function may not be registered yet
+-- when a second copy injects (race condition on server-hop + auto-exec),
+-- so we can't rely on it. Kill any Rayfield directly.
+local function killStrayGuis()
+    local function wipe(parent)
+        if not parent then return end
+        for _, g in ipairs(parent:GetChildren()) do
+            if g.Name == "Rayfield" or g.Name == "AutoWalkHUD" then
+                pcall(function() g:Destroy() end)
+            end
+        end
+    end
+    pcall(function() wipe(game:GetService("CoreGui")) end)
+    local plr = game:GetService("Players").LocalPlayer
+    if plr then pcall(function() wipe(plr:FindFirstChildOfClass("PlayerGui")) end) end
+end
+killStrayGuis()
+
 ------------------------------------------------------------------------
 -- Services
 ------------------------------------------------------------------------
@@ -1980,8 +1998,10 @@ local function buildGui()
     GuiRefs.rayfield = rf
     log("Rayfield window created")
 
-    -- Load saved config (toggles, sliders restore automatically via Flag names)
-    task.wait(0.2)
+    -- Load saved config (toggles, sliders restore automatically via Flag names).
+    -- Delay longer than 0.2s so Rayfield finishes laying tabs out first;
+    -- firing callbacks mid-build left the Farm tab blank until manually clicked.
+    task.wait(1.0)
     pcall(function()
         if rf.LoadConfiguration then rf:LoadConfiguration() end
     end)
@@ -2128,6 +2148,10 @@ State.connections.heartbeat = RunService.Heartbeat:Connect(function()
 end)
 
 task.spawn(function()
+    -- Late sweep: kill any stray Rayfield that appeared between startup
+    -- and now (e.g. the other instance's CDN load finally landed).
+    killStrayGuis()
+    if not isCurrentInstance() then return end
     local ok, err = pcall(buildGui)
     if not ok then warnf("buildGui error:", err) end
 end)
