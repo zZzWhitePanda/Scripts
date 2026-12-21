@@ -1048,13 +1048,9 @@ local function updateEsp()
                     box.square.Position = Vector2.new(screenPos.X - size/2, screenPos.Y - size/2)
                     box.square.Visible  = true
 
-                    if EspState.showLabel then
-                        box.label.Text     = ("Coin [%.0fm]"):format(dist)
-                        box.label.Position = Vector2.new(screenPos.X, screenPos.Y - size/2 - 16)
-                        box.label.Visible  = true
-                    else
-                        box.label.Visible = false
-                    end
+                    box.label.Text     = ("Token [%.0fm]"):format(dist)
+                    box.label.Position = Vector2.new(screenPos.X, screenPos.Y - size/2 - 16)
+                    box.label.Visible  = true
                 else
                     box.square.Visible = false
                     box.label.Visible  = false
@@ -1320,7 +1316,7 @@ local function buildGui()
     })
 
     Main:CreateToggle({
-        Name = "Coin ESP",
+        Name = "Token ESP",
         CurrentValue = false,
         Flag = "ESP",
         Callback = function(v)
@@ -1331,13 +1327,6 @@ local function buildGui()
                 refreshCoins()
             end
         end,
-    })
-
-    Main:CreateToggle({
-        Name = "ESP distance label",
-        CurrentValue = true,
-        Flag = "ESPLabel",
-        Callback = function(v) EspState.showLabel = v end,
     })
 
     Main:CreateToggle({
