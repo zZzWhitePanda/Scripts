@@ -659,6 +659,8 @@ local function clusterCountAround(pos, excludeInst)
     return n
 end
 
+local PROXIMITY_WIN_RADIUS = 10
+
 local function nearestCoin(fromPos)
     pruneBlacklist()
     pruneRecentCollects()
@@ -666,6 +668,7 @@ local function nearestCoin(fromPos)
     local maxTrack = CONFIG.TRACKING_MAX_DISTANCE or 300
     local cw = CONFIG.CLUSTER_WEIGHT or 0.12
     local best, bestScore
+    local proxBest, proxDist
     for _, c in ipairs(State.coins) do
         if c.instance and c.instance.Parent and not isBlacklisted(c.instance) then
             local pos = coinPosition(c.instance)
@@ -673,6 +676,11 @@ local function nearestCoin(fromPos)
                 c.position = pos
                 local direct = (pos - fromPos).Magnitude
                 if direct <= maxTrack then
+                    if direct < PROXIMITY_WIN_RADIUS then
+                        if (not proxDist) or direct < proxDist then
+                            proxBest, proxDist = c, direct
+                        end
+                    end
                     local eff    = effectiveDistance(fromPos, pos)
                     local nearby = clusterCountAround(pos, c.instance)
                     local score  = eff / (1 + nearby * cw)
@@ -683,6 +691,8 @@ local function nearestCoin(fromPos)
             end
         end
     end
+    -- Any coin within 10 studs wins no matter what cluster scoring says
+    if proxBest then return proxBest end
     return best
 end
 
@@ -877,6 +887,42 @@ local function mainLoop()
         end
 
         State.currentTarget = target.instance
+
+        -- Direct-walk shortcut for very close targets: skip pathfinding entirely
+        -- (pathfinder often detours around low furniture it could just walk/jump over).
+        local directDist = (target.position - myPos).Magnitude
+        if directDist < 12 then
+            setStatus("direct-walking to " .. target.instance.Name)
+            local _, humDirect, hrpDirect = getCharacter()
+            if humDirect and hrpDirect then
+                humDirect:MoveTo(target.position)
+                local t0 = tick()
+                local stuckRef = hrpDirect.Position
+                local stuckSince = t0
+                local reached = false
+                while tick() - t0 < 2.5 do
+                    if not State.running then break end
+                    if not (target.instance and target.instance.Parent) then
+                        reached = true; break
+                    end
+                    local cur = hrpDirect.Position
+                    if (cur - target.position).Magnitude < (CONFIG.COLLECTION_RADIUS or 2.5) then
+                        State.pendingOwn[target.instance] = tick() + 5.0
+                        reached = true; break
+                    end
+                    if (cur - stuckRef).Magnitude > 1.0 then
+                        stuckRef = cur; stuckSince = tick()
+                    elseif tick() - stuckSince > 0.8 then
+                        forceJump(humDirect)
+                        stuckSince = tick() + 0.4
+                    end
+                    task.wait(0.05)
+                end
+                if reached then continue end
+            end
+            -- Direct walk failed, fall through to pathfinding
+        end
+
         setStatus("pathing to " .. target.instance.Name)
 
         local path = computePath(myPos, target.position)
