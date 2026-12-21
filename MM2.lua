@@ -844,16 +844,16 @@ end
 -- Main loop
 ------------------------------------------------------------------------
 local function mainLoop()
-    setStatus("running")
+    setStatus("farming")
     while State.running do
         if not characterAlive() then
-            setStatus("waiting for character")
+            setStatus("waiting to spawn")
             task.wait(0.5)
             continue
         end
 
         if CONFIG.LOBBY_SAFE_MODE and isInLobby() then
-            setStatus("in lobby - paused (waiting for round)")
+            setStatus("in lobby - waiting for round")
             task.wait(1.0)
             continue
         end
@@ -866,7 +866,7 @@ local function mainLoop()
 
         -- No round active? (bag UI only exists in-round) -> idle, don't scan
         if bagNow == nil then
-            setStatus("no round - waiting")
+            setStatus("waiting for round")
             State.coins = {}
             State.attemptedCoins = {}
             State._pathFails = 0
@@ -895,7 +895,7 @@ local function mainLoop()
         -- Full bag: idle or auto-respawn
         if State.ownCollects >= (CONFIG.MAX_OWN_COLLECTS or 50) then
             if CONFIG.AUTO_RESPAWN_AT_CAP then
-                setStatus("cap hit - auto-respawning")
+                setStatus("bag full - respawning")
                 local _char, hum = getCharacter()
                 if hum then
                     pcall(function() hum.Health = 0 end)
@@ -905,7 +905,7 @@ local function mainLoop()
                 State.pendingOwn  = {}
                 continue
             else
-                setStatus(("cap hit - %d/%d collected, idling"):format(
+                setStatus(("bag full - %d/%d, idling"):format(
                     State.ownCollects, CONFIG.MAX_OWN_COLLECTS or 50))
                 task.wait(1.0)
                 continue
@@ -918,7 +918,7 @@ local function mainLoop()
         if #State.coins == 0 then
             refreshCoins()
             if #State.coins == 0 then
-                setStatus("no coins - idling")
+                setStatus("no tokens found - idling")
                 task.wait(CONFIG.IDLE_RESCAN)
                 continue
             end
@@ -926,7 +926,7 @@ local function mainLoop()
 
         local target = nearestCoin(myPos)
         if not target then
-            setStatus("nothing targetable - rescanning")
+            setStatus("looking for next token")
             refreshCoins()
             task.wait(CONFIG.IDLE_RESCAN)
             continue
@@ -939,7 +939,7 @@ local function mainLoop()
         -- (pathfinder often detours around low furniture it could just walk/jump over).
         local directDist = (target.position - myPos).Magnitude
         if directDist < 12 then
-            setStatus("direct-walking to " .. target.instance.Name)
+            setStatus("going to next token")
             local _, humDirect, hrpDirect = getCharacter()
             if humDirect and hrpDirect then
                 humDirect:MoveTo(target.position)
@@ -978,12 +978,12 @@ local function mainLoop()
             -- Direct walk failed, fall through to pathfinding
         end
 
-        setStatus("pathing to " .. target.instance.Name)
+        setStatus("going to next token")
 
         local path = computePath(myPos, target.position)
         if not path then
             blacklistCoin(target.instance, 5)
-            setStatus("no path, blacklist short")
+            setStatus("skipping unreachable token")
             task.wait(0.25)
             continue
         end
@@ -1038,17 +1038,17 @@ local function mainLoop()
         elseif elapsed > CONFIG.COIN_TIMEOUT then
             State.failureCount[targetInst] = nil
             blacklistCoin(targetInst)
-            setStatus("coin timeout, blacklisted")
+            setStatus("token timed out, skipping")
         else
             local n = (State.failureCount[targetInst] or 0) + 1
             State.failureCount[targetInst] = n
             if n >= (CONFIG.MAX_FAIL_COUNT or 2) then
                 blacklistCoin(targetInst, CONFIG.REPEAT_FAIL_COOLDOWN or 45)
-                setStatus(("coin unreachable (x%d), parking it"):format(n))
+                setStatus("skipping unreachable token")
                 State.failureCount[targetInst] = nil
             else
                 blacklistCoin(targetInst, CONFIG.FIRST_FAIL_COOLDOWN or 4)
-                setStatus(("coin fail %d - short cooldown"):format(n))
+                setStatus("looking for next token")
             end
         end
 
@@ -1581,6 +1581,8 @@ local function buildGui()
         pcall(function() rf:Notify(args) end)
     end
 
+    GuiRefs.statusLabel = Main:CreateLabel("Status: idle")
+
     Main:CreateToggle({
         Name = "Auto Collect",
         CurrentValue = false,
@@ -1765,11 +1767,8 @@ local function buildGui()
         Flag = "HopThreshold",
         Callback = function(v) ServerHop.threshold = v end,
     })
-    Server:CreateLabel("Settings auto-save; auto-collect resumes after hop")
-
     local Debug = Window:CreateTab("Debug", 4483362458)
 
-    GuiRefs.statusLabel = Debug:CreateLabel("Status: idle")
     GuiRefs.coinsLabel  = Debug:CreateLabel("Coins known: 0")
 
     Debug:CreateButton({
