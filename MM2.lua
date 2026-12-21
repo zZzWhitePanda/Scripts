@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.32"
+local SCRIPT_VERSION = "1.33"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1381,27 +1381,54 @@ end
 local Rayfield
 local function loadRayfield()
     if Rayfield then return Rayfield end
-    local localPath = "mm2 auto token collector/Rayfield.lua"
-    if typeof(readfile) == "function" and typeof(isfile) == "function" and isfile(localPath) then
-        local ok, mod = pcall(function()
-            return loadstring(readfile(localPath))()
-        end)
-        if ok and mod then
-            log("Rayfield loaded from disk:", localPath)
-            Rayfield = mod
-            return Rayfield
+
+    -- Tiny local fetch - httpFetch isn't defined yet at this file
+    -- position and we only need two tries.
+    local function tryGet(url)
+        local ok, body = pcall(function() return game:HttpGet(url) end)
+        if ok and type(body) == "string" and #body > 0 then return body end
+        return nil
+    end
+
+    -- Source order:
+    -- 1. On-disk cache if the executor exposes readfile/isfile
+    -- 2. Our own hosted copy (known-good FindFirstChild version)
+    -- 3. roproxy mirror of same
+    -- 4. sirius.menu CDN (last-resort - serves a version that crashes
+    --    with 'RobloxGui is not a valid member of CoreGui' on some
+    --    executors incl. Potassium)
+    local sources = {
+        { kind = "disk",  path = "mm2 auto token collector/Rayfield.lua" },
+        { kind = "http",  url  = "https://raw.githubusercontent.com/zZzWhitePanda/Scripts/main/Rayfield.lua" },
+        { kind = "http",  url  = "https://raw.githubusercontent.com.roproxy.com/zZzWhitePanda/Scripts/main/Rayfield.lua" },
+        { kind = "http",  url  = "https://sirius.menu/rayfield" },
+    }
+
+    for _, src in ipairs(sources) do
+        local body
+        if src.kind == "disk" then
+            if typeof(readfile) == "function" and typeof(isfile) == "function"
+               and isfile(src.path) then
+                local ok, data = pcall(function() return readfile(src.path) end)
+                if ok then body = data end
+            end
+        else
+            body = tryGet(src.url)
         end
-        warnf("local Rayfield load failed, falling back to CDN:", mod)
+        if body and #body > 100 then
+            local ok, mod = pcall(function() return loadstring(body)() end)
+            if ok and mod then
+                log("Rayfield loaded from " ..
+                    (src.kind == "disk" and src.path or src.url:sub(1, 60)))
+                Rayfield = mod
+                return Rayfield
+            end
+            warnf("Rayfield load failed from "
+                .. (src.kind == "disk" and src.path or src.url)
+                .. ": " .. tostring(mod):sub(1, 120))
+        end
     end
-    local ok, mod = pcall(function()
-        return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
-    end)
-    if ok and mod then
-        log("Rayfield loaded from CDN")
-        Rayfield = mod
-        return Rayfield
-    end
-    warnf("Rayfield failed to load from CDN:", mod)
+    warnf("Rayfield failed to load from all sources")
     return nil
 end
 
