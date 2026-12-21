@@ -501,6 +501,10 @@ end
 detectElite()
 
 local function setStatus(s)
+    if State.lastStatus == s then
+        State.lastStatus = s
+        return
+    end
     State.lastStatus = s
     log("status:", s)
 end
@@ -917,11 +921,16 @@ local function mainLoop()
                 while tick() - t0 < 2.5 do
                     if not State.running then break end
                     if not (target.instance and target.instance.Parent) then
+                        dropCoin(target.instance)
                         reached = true; break
                     end
                     local cur = hrpDirect.Position
                     if (cur - target.position).Magnitude < (CONFIG.COLLECTION_RADIUS or 2.5) then
                         State.pendingOwn[target.instance] = tick() + 5.0
+                        -- Optimistic removal so we don't re-target the same coin
+                        -- while the server's DescendantRemoving signal catches up.
+                        dropCoin(target.instance)
+                        blacklistCoin(target.instance, 2)
                         reached = true; break
                     end
                     if (cur - stuckRef).Magnitude > 1.0 then
@@ -932,7 +941,10 @@ local function mainLoop()
                     end
                     task.wait(0.05)
                 end
-                if reached then continue end
+                if reached then
+                    task.wait(0.1)
+                    continue
+                end
             end
             -- Direct walk failed, fall through to pathfinding
         end
