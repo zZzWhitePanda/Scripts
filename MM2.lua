@@ -655,7 +655,7 @@ end
 -- Movement
 ------------------------------------------------------------------------
 local lastJumpTime = 0
-local JUMP_COOLDOWN = 0.7
+local JUMP_COOLDOWN = 0.8
 
 local function forceJump(hum)
     if not hum then return end
@@ -669,6 +669,7 @@ local function forceJump(hum)
     end
     lastJumpTime = now
     pcall(function() hum.Jump = true end)
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
 end
 
 local function walkPath(path, shouldAbort)
