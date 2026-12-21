@@ -1,5 +1,5 @@
 --!nocheck
--- MM2 Auto Token Collector
+-- MM2 Legit Auto Farm
 
 ------------------------------------------------------------------------
 -- Previous-instance cleanup
@@ -1293,15 +1293,15 @@ local function buildGui()
     end
 
     local Window = rf:CreateWindow({
-        Name              = "MM2 AutoToken",
-        LoadingTitle      = "MM2 AutoToken",
-        LoadingSubtitle   = "by ENI",
+        Name              = "MM2 Legit Auto Farm",
+        LoadingTitle      = "MM2 Legit Auto Farm",
+        LoadingSubtitle   = "by zZzPanda",
         ConfigurationSaving = { Enabled = false },
         KeySystem         = false,
         Discord           = { Enabled = false },
     })
 
-    local Main = Window:CreateTab("Main", 4483362458)
+    local Main = Window:CreateTab("Farm", 4483362458)
 
     local function safeNotify(args)
         pcall(function() rf:Notify(args) end)
