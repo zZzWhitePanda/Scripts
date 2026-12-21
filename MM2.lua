@@ -1556,6 +1556,7 @@ local ServerHop = {
     autoEnabled  = false,
     threshold    = 8,
     targetMin    = 2,  -- Hop into servers with at least this many players (avoid empty bot-farm servers)
+    hopAlone     = false,
     hopping      = false,
 }
 
@@ -1638,12 +1639,16 @@ task.spawn(function()
     while true do
         task.wait(5)
         if not isCurrentInstance() then return end
-        if ServerHop.autoEnabled and not ServerHop.hopping then
-            local n = #Players:GetPlayers()
-            if n >= ServerHop.threshold then
-                log(("Auto-hop triggered: %d players >= %d threshold"):format(n, ServerHop.threshold))
-                hopServer()
-            end
+        if ServerHop.hopping then continue end
+        local n = #Players:GetPlayers()
+        -- Alone-in-server hop (no game to play with 1 player)
+        if ServerHop.hopAlone and n <= 1 then
+            log("Auto-hop triggered: alone in server")
+            hopServer()
+        -- Threshold hop (too many players)
+        elseif ServerHop.autoEnabled and n >= ServerHop.threshold then
+            log(("Auto-hop triggered: %d players >= %d threshold"):format(n, ServerHop.threshold))
+            hopServer()
         end
     end
 end)
@@ -1908,6 +1913,12 @@ local function buildGui()
             safeNotify({ Title = "Server Hop", Content = "Finding server...", Duration = 2 })
             task.spawn(hopServer)
         end,
+    })
+    Server:CreateToggle({
+        Name = "Auto-hop if alone (only 1 player in server)",
+        CurrentValue = false,
+        Flag = "HopIfAlone",
+        Callback = function(v) ServerHop.hopAlone = v end,
     })
     Server:CreateToggle({
         Name = "Auto-hop at player threshold",
