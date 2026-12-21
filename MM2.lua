@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.24"
+local SCRIPT_VERSION = "1.25"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -595,9 +595,6 @@ local function refreshCoins()
         return
     end
     State.coins = scanCoins(State.mapRoot)
-    log("coins found:", #State.coins,
-        "(mapRoot:", State.mapRoot and State.mapRoot:GetFullName() or "nil",
-        "globalScan:", tostring(CONFIG.GLOBAL_COIN_SCAN), ")")
     hookCoinRemoval()
     hookContainerAdds()
 end
@@ -1702,20 +1699,27 @@ end
 
 local function findEmptiestServer()
     local minPlayers = getTargetMin()
-    -- At min=1 the user just wants a non-empty server; don't bump the
-    -- soft floor past their intent.
-    local softFloor  = (minPlayers <= 1) and minPlayers or (minPlayers + 2)
 
     local baseUrl = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true"
 
-    local strict, loose = {}, {}
+    -- Upper cap keeps us out of near-full servers so we actually have
+    -- room to farm. MM2 caps at 12/server, so upperCap=max-3 leaves at
+    -- least 3 open slots after we land.
+    local function inWindow(s, max)
+        return s.playing >= minPlayers
+           and s.playing <= (s.maxPlayers - 3)
+    end
+
+    local qualifying = {}
     local scanned = 0
     local firstErrLogged = false
     local cursor
+    local bestSeen  -- lowest playing count we've spotted so far
 
-    -- MM2 has thousands of ghost servers at the top of the listing, so
-    -- allow deep pagination. Via roproxy this is cheap - no rate limit.
+    -- MM2 can serve high-playing servers at the top of the listing, so
+    -- paginate deep enough to find emptier ones. Via roproxy this is
+    -- cheap - no rate limit.
     for page = 1, 100 do
         local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
         local body, ferr = httpFetch(full)
@@ -1742,43 +1746,42 @@ local function findEmptiestServer()
 
         for _, s in ipairs(decoded.data) do
             scanned = scanned + 1
-            if s.id ~= game.JobId
-               and s.playing and s.maxPlayers
-               and s.playing < s.maxPlayers then
-                if s.playing >= softFloor then
-                    table.insert(strict, s)
-                end
-                if s.playing >= minPlayers then
-                    table.insert(loose, s)
+            if s.id ~= game.JobId and s.playing and s.maxPlayers
+               and inWindow(s) then
+                table.insert(qualifying, s)
+                if not bestSeen or s.playing < bestSeen then
+                    bestSeen = s.playing
                 end
             end
         end
 
-        if #strict >= 30 then break end
+        -- Short-circuit once we've found several servers close to the
+        -- floor - no point scanning 10k more if we already have good ones.
+        if bestSeen and bestSeen <= minPlayers + 3 and #qualifying >= 20 then
+            break
+        end
 
         cursor = decoded.nextPageCursor
         if not cursor then break end
         task.wait(0.05)
     end
 
-    log(("Server hop: scanned %d servers, minPlayers=%d (targetMin=%s), strict=%d loose=%d"):format(
-        scanned, minPlayers, tostring(ServerHop.targetMin), #strict, #loose))
+    log(("Server hop: scanned %d, minPlayers=%d, qualifying=%d, bestSeen=%s"):format(
+        scanned, minPlayers, #qualifying, tostring(bestSeen)))
 
-    local pool = (#strict > 0) and strict or loose
-    if #pool == 0 then
-        log(("Server hop: no server with >= %d players; staying put"):format(minPlayers))
+    if #qualifying == 0 then
+        log(("Server hop: no server in [%d .. maxPlayers-3]; staying put"):format(minPlayers))
         return nil
     end
 
-    -- Sort ascending so we pick from the SMALLEST end of the qualifying
-    -- pool (empty-ish but above the floor). Random choice from the
-    -- bottom half spreads multiple bots instead of stampeding one server.
-    table.sort(pool, function(a, b) return a.playing < b.playing end)
-    local cap = math.max(1, math.ceil(#pool / 2))
-    local pick = pool[math.random(1, cap)]
-    log(("Server hop: picked %s (%d/%d players, floor=%d, pool=%s %d)"):format(
-        pick.id, pick.playing, pick.maxPlayers, minPlayers,
-        (pool == strict) and "strict" or "loose", cap))
+    -- Sort ascending, then pick randomly from the 5 lowest-playing
+    -- servers. Keeps us in genuinely empty-ish servers while still
+    -- spreading load across a few so bots don't stampede the same one.
+    table.sort(qualifying, function(a, b) return a.playing < b.playing end)
+    local cap = math.min(5, #qualifying)
+    local pick = qualifying[math.random(1, cap)]
+    log(("Server hop: picked %s (%d/%d players, floor=%d, pool=%d of %d)"):format(
+        pick.id, pick.playing, pick.maxPlayers, minPlayers, cap, #qualifying))
     return pick
 end
 
@@ -2236,7 +2239,6 @@ function hookCoinRemoval()
             if c.instance == inst then
                 State.coinsCollected += 1
                 dropCoin(inst)
-                log("coin removed:", inst.Name, "total collected:", State.coinsCollected)
                 break
             end
         end
