@@ -1915,16 +1915,13 @@ local function buildGui()
         end,
     })
     Server:CreateToggle({
-        Name = "Auto-hop if alone (only 1 player in server)",
-        CurrentValue = false,
-        Flag = "HopIfAlone",
-        Callback = function(v) ServerHop.hopAlone = v end,
-    })
-    Server:CreateToggle({
         Name = "Auto-hop at player threshold",
         CurrentValue = false,
         Flag = "AutoHop",
-        Callback = function(v) ServerHop.autoEnabled = v end,
+        Callback = function(v)
+            ServerHop.autoEnabled = v
+            ServerHop.hopAlone = v
+        end,
     })
     Server:CreateSlider({
         Name = "Hop when players >=",
