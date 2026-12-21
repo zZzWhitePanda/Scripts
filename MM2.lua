@@ -708,6 +708,39 @@ local function readBagCount()
     return found and total or nil
 end
 
+-- End-of-round victory banner detection. In MM2 the server deletes coin
+-- instances a few seconds before the bag UI tears down, so relying on
+-- bag==nil alone leaves the bot chasing ghost coin references. The
+-- victory frames (InnocentVictory / MurdererVictory / RunnerVictory /
+-- VillagerVictory) go Visible the moment the round is called.
+local VICTORY_FRAME_NAMES = {
+    InnocentVictory = true,
+    MurdererVictory = true,
+    RunnerVictory   = true,
+    VillagerVictory = true,
+}
+local function isVictoryScreenUp()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, inst in ipairs(pg:GetDescendants()) do
+        if VICTORY_FRAME_NAMES[inst.Name] and inst:IsA("GuiObject") and inst.Visible then
+            local node = inst.Parent
+            local allVis = true
+            while node and node ~= pg do
+                if node:IsA("GuiObject") and not node.Visible then
+                    allVis = false; break
+                end
+                if node:IsA("ScreenGui") and not node.Enabled then
+                    allVis = false; break
+                end
+                node = node.Parent
+            end
+            if allVis then return true end
+        end
+    end
+    return false
+end
+
 local function cullStaleCoins()
     local kept = {}
     for _, c in ipairs(State.coins) do
@@ -919,6 +952,18 @@ local function mainLoop()
             State._pathFails = 0
             State._pathFailsSince = nil
             task.wait(1.0)
+            continue
+        end
+
+        -- Victory banner up? Coins already despawned server-side; stop
+        -- chasing them even though the bag UI is still up for a few more
+        -- seconds. Treat the rest of this window as between-rounds.
+        if isVictoryScreenUp() then
+            setStatus("round over - waiting for next")
+            State.coins = {}
+            State.attemptedCoins = {}
+            State.currentTarget = nil
+            task.wait(0.5)
             continue
         end
 
@@ -1466,15 +1511,10 @@ local function applyMovement()
     if not hum then return end
     pcall(function() hum.WalkSpeed  = Movement.walkSpeed end)
     pcall(function() hum.JumpPower  = Movement.jumpPower end)
-    -- Trusses hijack pathing (bot clings and can't get down).
-    -- Disable the Climbing state so trusses act like regular geometry.
-    pcall(function()
-        hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
-        -- If already climbing (edge case), knock us out of it
-        if hum:GetState() == Enum.HumanoidStateType.Climbing then
-            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-        end
-    end)
+    -- Climbing stays enabled - some maps (e.g. sewer exits) have real
+    -- ladders that must be climbed. The watchdog below handles the
+    -- truss-cling case by checking vertical movement, not by banning
+    -- climbing outright.
 end
 
 LocalPlayer.CharacterAdded:Connect(function()
@@ -1491,29 +1531,41 @@ task.spawn(function()
     applyMovement()
 end)
 
--- Climbing-stuck watchdog: if humanoid stays in Climbing state longer than
--- 3 seconds, forcibly exit it and jump off (handles weird climbable geometry
--- beyond trusses - some map objects can trigger the climb state too).
+-- Climbing-stuck watchdog: real ladders are fine (vertical position
+-- keeps changing). Truss-cling cases sit in Climbing state without
+-- actually moving up or down - only those get kicked off.
 task.spawn(function()
-    local climbingSince = nil
+    local climbStartY, climbStartT = nil, nil
     while true do
-        task.wait(0.5)
+        task.wait(0.4)
         if not isCurrentInstance() then return end
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if hum then
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hum and hrp then
             if hum:GetState() == Enum.HumanoidStateType.Climbing then
-                climbingSince = climbingSince or tick()
-                if tick() - climbingSince > 3 then
-                    pcall(function()
-                        hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
-                        hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-                        hum.Jump = true
-                    end)
-                    climbingSince = nil
+                if not climbStartT then
+                    climbStartT = tick()
+                    climbStartY = hrp.Position.Y
+                else
+                    local elapsed = tick() - climbStartT
+                    local dy = math.abs(hrp.Position.Y - climbStartY)
+                    -- If we've been in climb state 2s+ but moved < 2 studs
+                    -- vertically, we're clinging to a truss, not climbing.
+                    if elapsed > 2 and dy < 2 then
+                        pcall(function()
+                            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                            hum.Jump = true
+                        end)
+                        climbStartT, climbStartY = nil, nil
+                    elseif dy >= 2 then
+                        -- Real climb in progress, reset the window
+                        climbStartT = tick()
+                        climbStartY = hrp.Position.Y
+                    end
                 end
             else
-                climbingSince = nil
+                climbStartT, climbStartY = nil, nil
             end
         end
     end
@@ -1572,19 +1624,25 @@ local function queueReinject()
     end
 end
 
+-- Resolve the live target-min value every time we need it. Rayfield's
+-- config restore is async and callback-firing has edge cases, so always
+-- read straight off the flag and fall back to the slot variable.
+local function getTargetMin()
+    local rf = GuiRefs.rayfield
+    local v
+    if rf and rf.Flags and rf.Flags.TargetMinPlayers then
+        v = tonumber(rf.Flags.TargetMinPlayers.CurrentValue)
+    end
+    v = v or tonumber(ServerHop.targetMin) or 1
+    ServerHop.targetMin = v
+    return v
+end
+
 local function findEmptiestServer()
     local url = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
 
-    -- Pull the live value straight from the Rayfield flag at hop time so a
-    -- config restore that didn't fire the slider callback can't leave us
-    -- running on the default.
-    local rf = GuiRefs.rayfield
-    if rf and rf.Flags and rf.Flags.TargetMinPlayers
-       and rf.Flags.TargetMinPlayers.CurrentValue then
-        ServerHop.targetMin = rf.Flags.TargetMinPlayers.CurrentValue
-    end
-    local minPlayers = ServerHop.targetMin or 1
+    local minPlayers = getTargetMin()
     local allPages = {}
 
     -- Pull up to 10 pages once; filter in-memory so retry doesn't re-fetch.
@@ -1652,6 +1710,7 @@ task.spawn(function()
         if not isCurrentInstance() then return end
         if ServerHop.hopping then continue end
         local n = #Players:GetPlayers()
+        local minP = getTargetMin()
         -- Alone-in-server hop (no game to play with 1 player)
         if ServerHop.hopAlone and n <= 1 then
             log("Auto-hop triggered: alone in server")
@@ -1659,6 +1718,12 @@ task.spawn(function()
         -- Threshold hop (too many players)
         elseif ServerHop.autoEnabled and n >= ServerHop.threshold then
             log(("Auto-hop triggered: %d players >= %d threshold"):format(n, ServerHop.threshold))
+            hopServer()
+        -- Post-landing bouncer: we got teleported into a server that
+        -- undershoots the floor (stale listing cache, players left
+        -- between query and landing). Bounce out and try again.
+        elseif ServerHop.autoEnabled and minP > 1 and n < minP then
+            log(("Auto-hop triggered: %d players < %d min (bouncing)"):format(n, minP))
             hopServer()
         end
     end
@@ -2031,10 +2096,12 @@ local function buildGui()
     pcall(function()
         if rf.LoadConfiguration then rf:LoadConfiguration() end
     end)
-    -- Rayfield's LoadConfiguration restores CurrentValue but doesn't reliably
-    -- fire each element's Callback, so internal state (ServerHop.targetMin,
-    -- Movement.walkSpeed, etc.) can stay on defaults even though the UI shows
-    -- the saved value. Fire every callback once with the restored value.
+    -- Rayfield fires each Flag's Callback via task.spawn inside Set during
+    -- LoadConfiguration, which is async. Wait for those to settle, then
+    -- hydrate one more time with the now-updated CurrentValue so any
+    -- internal state (ServerHop.targetMin, Movement.walkSpeed, etc.) that
+    -- missed the async callback lands on the saved value.
+    task.wait(0.6)
     pcall(function()
         if not rf.Flags then return end
         for _, flag in pairs(rf.Flags) do
