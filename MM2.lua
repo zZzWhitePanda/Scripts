@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.25"
+local SCRIPT_VERSION = "1.26"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1639,11 +1639,17 @@ local function getTargetMin()
     return v
 end
 
--- HTTP fetch with staged fallbacks and per-stage error reporting so
--- we actually see which layer died.
+-- HTTP fetch. Stages ordered by what actually survives rate-limits and
+-- WAFs: game:HttpGet on roproxy wins almost always (no custom headers
+-- means no 403 from the proxy, and roproxy has no per-user rate limit).
 local function httpFetch(url)
     local proxyUrl = url:gsub("games%.roblox%.com", "games.roproxy.com")
     local errs = {}
+
+    -- Stage 1: game:HttpGet on roproxy (primary - vanilla headers, no RL).
+    local ok1, body1 = pcall(function() return game:HttpGet(proxyUrl) end)
+    if ok1 and type(body1) == "string" and #body1 > 0 then return body1 end
+    errs[#errs+1] = ("proxy-get: %s"):format(tostring(body1):sub(1, 60))
 
     local nativeReq = (syn and syn.request)
                    or (http and http.request)
@@ -1651,32 +1657,12 @@ local function httpFetch(url)
                    or http_request
                    or request
 
-    -- Stage 1: native request on roproxy (best: no rate limit, returns
-    -- status + body on 4xx instead of throwing).
-    if nativeReq then
-        local ok, res = pcall(function()
-            return nativeReq({
-                Url = proxyUrl,
-                Method = "GET",
-                Headers = { ["User-Agent"] = "Roblox/WinInet" },
-            })
-        end)
-        if ok and res and res.StatusCode == 200 and res.Body and #res.Body > 0 then
-            return res.Body
-        end
-        if ok and res then
-            errs[#errs+1] = ("proxy-native %s"):format(tostring(res.StatusCode))
-        else
-            errs[#errs+1] = ("proxy-native err: %s"):format(tostring(res):sub(1, 60))
-        end
-    end
-
-    -- Stage 2: game:HttpGet on roproxy (throws on non-2xx).
-    local ok2, body2 = pcall(function() return game:HttpGet(proxyUrl) end)
+    -- Stage 2: game:HttpGet on original Roblox endpoint.
+    local ok2, body2 = pcall(function() return game:HttpGet(url) end)
     if ok2 and type(body2) == "string" and #body2 > 0 then return body2 end
-    errs[#errs+1] = ("proxy-get: %s"):format(tostring(body2):sub(1, 60))
+    errs[#errs+1] = ("rblx-get: %s"):format(tostring(body2):sub(1, 60))
 
-    -- Stage 3: native request on original Roblox endpoint.
+    -- Stage 3: native request on original endpoint (sees 429 body too).
     if nativeReq then
         local ok3, res3 = pcall(function()
             return nativeReq({ Url = url, Method = "GET" })
@@ -1689,11 +1675,6 @@ local function httpFetch(url)
         end
     end
 
-    -- Stage 4: last-resort game:HttpGet on original.
-    local ok4, body4 = pcall(function() return game:HttpGet(url) end)
-    if ok4 and type(body4) == "string" and #body4 > 0 then return body4 end
-    errs[#errs+1] = ("rblx-get: %s"):format(tostring(body4):sub(1, 60))
-
     return nil, table.concat(errs, " | ")
 end
 
@@ -1703,19 +1684,16 @@ local function findEmptiestServer()
     local baseUrl = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true"
 
-    -- Upper cap keeps us out of near-full servers so we actually have
-    -- room to farm. MM2 caps at 12/server, so upperCap=max-3 leaves at
-    -- least 3 open slots after we land.
-    local function inWindow(s, max)
-        return s.playing >= minPlayers
-           and s.playing <= (s.maxPlayers - 3)
-    end
+    -- Three tiers of "qualifying" - we prefer wide-open servers but
+    -- fall back to anything with room if the preferred window is empty.
+    local emptiest = {}  -- playing in [min .. maxPlayers-4] (4+ open seats)
+    local roomy    = {}  -- playing in [min .. maxPlayers-2] (2+ open seats)
+    local anyroom  = {}  -- playing in [min .. maxPlayers-1] (1+ open seat)
 
-    local qualifying = {}
     local scanned = 0
     local firstErrLogged = false
     local cursor
-    local bestSeen  -- lowest playing count we've spotted so far
+    local bestSeen
 
     -- MM2 can serve high-playing servers at the top of the listing, so
     -- paginate deep enough to find emptier ones. Via roproxy this is
@@ -1747,41 +1725,48 @@ local function findEmptiestServer()
         for _, s in ipairs(decoded.data) do
             scanned = scanned + 1
             if s.id ~= game.JobId and s.playing and s.maxPlayers
-               and inWindow(s) then
-                table.insert(qualifying, s)
+               and s.playing >= minPlayers
+               and s.playing < s.maxPlayers then
+                table.insert(anyroom, s)
+                if s.playing <= s.maxPlayers - 2 then
+                    table.insert(roomy, s)
+                end
+                if s.playing <= s.maxPlayers - 4 then
+                    table.insert(emptiest, s)
+                end
                 if not bestSeen or s.playing < bestSeen then
                     bestSeen = s.playing
                 end
             end
         end
 
-        -- Short-circuit once we've found several servers close to the
-        -- floor - no point scanning 10k more if we already have good ones.
-        if bestSeen and bestSeen <= minPlayers + 3 and #qualifying >= 20 then
-            break
-        end
+        -- Short-circuit once the emptiest tier has a healthy pool.
+        if #emptiest >= 20 then break end
 
         cursor = decoded.nextPageCursor
         if not cursor then break end
         task.wait(0.05)
     end
 
-    log(("Server hop: scanned %d, minPlayers=%d, qualifying=%d, bestSeen=%s"):format(
-        scanned, minPlayers, #qualifying, tostring(bestSeen)))
+    local pool, tierName
+    if #emptiest > 0 then pool, tierName = emptiest, "emptiest"
+    elseif #roomy > 0 then pool, tierName = roomy, "roomy"
+    else pool, tierName = anyroom, "anyroom" end
 
-    if #qualifying == 0 then
-        log(("Server hop: no server in [%d .. maxPlayers-3]; staying put"):format(minPlayers))
+    log(("Server hop: scanned %d, min=%d, emptiest=%d roomy=%d anyroom=%d, bestSeen=%s"):format(
+        scanned, minPlayers, #emptiest, #roomy, #anyroom, tostring(bestSeen)))
+
+    if #pool == 0 then
+        log(("Server hop: no server with room above %d players; staying put"):format(minPlayers))
         return nil
     end
 
-    -- Sort ascending, then pick randomly from the 5 lowest-playing
-    -- servers. Keeps us in genuinely empty-ish servers while still
-    -- spreading load across a few so bots don't stampede the same one.
-    table.sort(qualifying, function(a, b) return a.playing < b.playing end)
-    local cap = math.min(5, #qualifying)
-    local pick = qualifying[math.random(1, cap)]
-    log(("Server hop: picked %s (%d/%d players, floor=%d, pool=%d of %d)"):format(
-        pick.id, pick.playing, pick.maxPlayers, minPlayers, cap, #qualifying))
+    -- Sort ascending and random-pick from the 5 lowest in the chosen tier.
+    table.sort(pool, function(a, b) return a.playing < b.playing end)
+    local cap = math.min(5, #pool)
+    local pick = pool[math.random(1, cap)]
+    log(("Server hop: picked %s (%d/%d players, tier=%s, from %d)"):format(
+        pick.id, pick.playing, pick.maxPlayers, tierName, #pool))
     return pick
 end
 
