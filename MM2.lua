@@ -655,28 +655,18 @@ end
 -- Movement
 ------------------------------------------------------------------------
 local lastJumpTime = 0
-local JUMP_COOLDOWN = 0.6
-
-local function isGrounded(hum)
-    if not hum then return false end
-    local state = hum:GetState()
-    if state == Enum.HumanoidStateType.Freefall
-       or state == Enum.HumanoidStateType.Jumping
-       or state == Enum.HumanoidStateType.FallingDown
-       or state == Enum.HumanoidStateType.Flying then
-        return false
-    end
-    if hum.FloorMaterial == Enum.Material.Air then
-        return false
-    end
-    return true
-end
+local JUMP_COOLDOWN = 0.7
 
 local function forceJump(hum)
     if not hum then return end
     local now = tick()
     if now - lastJumpTime < JUMP_COOLDOWN then return end
-    if not isGrounded(hum) then return end
+    local state = hum:GetState()
+    if state == Enum.HumanoidStateType.Freefall
+       or state == Enum.HumanoidStateType.Jumping
+       or state == Enum.HumanoidStateType.FallingDown then
+        return
+    end
     lastJumpTime = now
     pcall(function() hum.Jump = true end)
 end
