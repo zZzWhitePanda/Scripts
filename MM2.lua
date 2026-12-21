@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.21"
+local SCRIPT_VERSION = "1.22"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1642,39 +1642,74 @@ local function getTargetMin()
     return v
 end
 
+-- HTTP fetch that tries the executor's native request() first (works
+-- around domain restrictions game:HttpGet runs into), then falls back
+-- to game:HttpGet, then to the roproxy mirror. Returns body string or
+-- (nil, reason).
+local function httpFetch(url)
+    local nativeReq = (syn and syn.request)
+                   or (http and http.request)
+                   or (fluxus and fluxus.request)
+                   or http_request
+                   or request
+    if nativeReq then
+        local ok, res = pcall(function()
+            return nativeReq({ Url = url, Method = "GET" })
+        end)
+        if ok and res and (res.StatusCode == 200 or res.Success) and res.Body then
+            return res.Body
+        end
+        if ok and res then
+            local sc = tostring(res.StatusCode or "?")
+            if res.Body and #res.Body > 0 then
+                return nil, "native " .. sc .. " body=" .. res.Body:sub(1, 80)
+            end
+            return nil, "native status=" .. sc
+        end
+    end
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" and #body > 0 then return body end
+    local proxyUrl = url:gsub("games%.roblox%.com", "games.roproxy.com")
+    local ok2, body2 = pcall(function() return game:HttpGet(proxyUrl) end)
+    if ok2 and type(body2) == "string" and #body2 > 0 then return body2 end
+    return nil, tostring(body or "") .. " / proxy: " .. tostring(body2 or "")
+end
+
 local function findEmptiestServer()
     local minPlayers = getTargetMin()
     local softFloor  = minPlayers + 2
 
-    -- Roblox rejects sortOrder=Desc on this endpoint (400) which was
-    -- making every HttpGet pcall fail silently and leave scanned=0.
-    -- Drop sortOrder entirely and paginate deeper instead.
     local baseUrl = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?limit=100"
 
     local strict, loose = {}, {}
     local scanned = 0
-    local httpErrs = 0
+    local firstErrLogged = false
     local cursor
 
-    -- Scan up to 50 pages; bail as soon as strict pool is healthy.
     for page = 1, 50 do
         local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
-        local ok, rawOrErr = pcall(function() return game:HttpGet(full) end)
-        if not ok then
-            httpErrs = httpErrs + 1
-            if httpErrs == 1 then
-                log(("Server hop: HttpGet failed on page %d: %s"):format(
-                    page, tostring(rawOrErr):sub(1, 120)))
+        local body, ferr = httpFetch(full)
+        if not body then
+            if not firstErrLogged then
+                log(("Server hop: fetch failed p%d: %s"):format(
+                    page, tostring(ferr):sub(1, 160)))
+                firstErrLogged = true
             end
-            -- One retry after a brief pause
-            task.wait(0.3)
-            ok, rawOrErr = pcall(function() return game:HttpGet(full) end)
-            if not ok then break end
+            break
         end
         local decoded
-        local ok2 = pcall(function() decoded = HttpService:JSONDecode(rawOrErr) end)
-        if not ok2 or not decoded or not decoded.data then break end
+        local ok2 = pcall(function() decoded = HttpService:JSONDecode(body) end)
+        if not ok2 or not decoded then
+            log(("Server hop: JSON decode failed p%d, body: %s"):format(
+                page, body:sub(1, 120)))
+            break
+        end
+        if not decoded.data then
+            log(("Server hop: no 'data' field p%d, body: %s"):format(
+                page, body:sub(1, 160)))
+            break
+        end
 
         for _, s in ipairs(decoded.data) do
             scanned = scanned + 1
@@ -1690,7 +1725,6 @@ local function findEmptiestServer()
             end
         end
 
-        -- Enough candidates? stop early.
         if #strict >= 30 then break end
 
         cursor = decoded.nextPageCursor
