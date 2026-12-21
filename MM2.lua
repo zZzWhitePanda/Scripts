@@ -1377,6 +1377,86 @@ task.spawn(function()
     end
 end)
 
+------------------------------------------------------------------------
+-- Server hopping
+------------------------------------------------------------------------
+local TeleportService = game:GetService("TeleportService")
+local HttpService     = game:GetService("HttpService")
+
+local ServerHop = {
+    autoEnabled = false,
+    threshold   = 8,
+    hopping     = false,
+}
+
+local LOADSTRING_SRC = [[loadstring(game:HttpGet("https://raw.githubusercontent.com/zZzWhitePanda/Scripts/main/MM2.lua?t="..tick()))()]]
+
+local function queueReinject()
+    local qot = (syn and syn.queue_on_teleport)
+             or queue_on_teleport
+             or (fluxus and fluxus.queue_on_teleport)
+             or queueonteleport
+    if qot then
+        pcall(function() qot(LOADSTRING_SRC) end)
+    end
+end
+
+local function findEmptiestServer()
+    local url = "https://games.roblox.com/v1/games/"
+        .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+    local cursor
+    for _ = 1, 10 do
+        local full = url .. (cursor and ("&cursor=" .. cursor) or "")
+        local ok, raw = pcall(function() return game:HttpGet(full) end)
+        if not ok then return nil end
+        local decoded
+        local ok2 = pcall(function() decoded = HttpService:JSONDecode(raw) end)
+        if not ok2 or not decoded or not decoded.data then return nil end
+        for _, s in ipairs(decoded.data) do
+            if s.id ~= game.JobId
+               and s.playing and s.maxPlayers
+               and s.playing < s.maxPlayers then
+                return s
+            end
+        end
+        cursor = decoded.nextPageCursor
+        if not cursor then break end
+    end
+    return nil
+end
+
+local function hopServer()
+    if ServerHop.hopping then return end
+    ServerHop.hopping = true
+    log("Server hop: finding emptiest server...")
+    local target = findEmptiestServer()
+    if not target then
+        log("Server hop: no server found")
+        ServerHop.hopping = false
+        return
+    end
+    log(("Server hop: teleporting to %s (%d/%d players)"):format(
+        target.id, target.playing, target.maxPlayers))
+    queueReinject()
+    pcall(function()
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, target.id, LocalPlayer)
+    end)
+end
+
+-- Auto-hop watcher: check player count every 5s
+task.spawn(function()
+    while true do
+        task.wait(5)
+        if ServerHop.autoEnabled and not ServerHop.hopping then
+            local n = #Players:GetPlayers()
+            if n >= ServerHop.threshold then
+                log(("Auto-hop triggered: %d players >= %d threshold"):format(n, ServerHop.threshold))
+                hopServer()
+            end
+        end
+    end
+end)
+
 local function pollRoundAndCoins()
     local bag
     pcall(function() bag = readBagCount() end)
@@ -1445,7 +1525,11 @@ local function buildGui()
         Name              = "MM2 Legit Auto Farm",
         LoadingTitle      = "MM2 Legit Auto Farm",
         LoadingSubtitle   = "by zZzPanda",
-        ConfigurationSaving = { Enabled = false },
+        ConfigurationSaving = {
+            Enabled      = true,
+            FolderName   = "MM2LegitAutoFarm",
+            FileName     = "Config",
+        },
         KeySystem         = false,
         Discord           = { Enabled = false },
     })
@@ -1616,6 +1700,32 @@ local function buildGui()
         end,
     })
 
+    local Server = Window:CreateTab("Server", 4483362458)
+
+    Server:CreateButton({
+        Name = "Hop to emptiest server now",
+        Callback = function()
+            safeNotify({ Title = "Server Hop", Content = "Finding server...", Duration = 2 })
+            task.spawn(hopServer)
+        end,
+    })
+    Server:CreateToggle({
+        Name = "Auto-hop at player threshold",
+        CurrentValue = false,
+        Flag = "AutoHop",
+        Callback = function(v) ServerHop.autoEnabled = v end,
+    })
+    Server:CreateSlider({
+        Name = "Hop when players >=",
+        Range = { 2, 15 },
+        Increment = 1,
+        Suffix = " players",
+        CurrentValue = ServerHop.threshold,
+        Flag = "HopThreshold",
+        Callback = function(v) ServerHop.threshold = v end,
+    })
+    Server:CreateLabel("Settings auto-save; auto-collect resumes after hop")
+
     local Debug = Window:CreateTab("Debug", 4483362458)
 
     GuiRefs.statusLabel = Debug:CreateLabel("Status: idle")
@@ -1687,6 +1797,12 @@ local function buildGui()
     GuiRefs.window = Window
     GuiRefs.rayfield = rf
     log("Rayfield window created")
+
+    -- Load saved config (toggles, sliders restore automatically via Flag names)
+    task.wait(0.2)
+    pcall(function()
+        if rf.LoadConfiguration then rf:LoadConfiguration() end
+    end)
 end
 
 ------------------------------------------------------------------------
