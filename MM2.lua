@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.29"
+local SCRIPT_VERSION = "1.30"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1608,7 +1608,6 @@ local HttpService     = game:GetService("HttpService")
 local ServerHop = {
     autoEnabled  = false,
     threshold    = 8,
-    targetMin    = 2,  -- Hop into servers with at least this many players (avoid empty bot-farm servers)
     hopAlone     = false,
     hopping      = false,
 }
@@ -1623,20 +1622,6 @@ local function queueReinject()
     if qot then
         pcall(function() qot(LOADSTRING_SRC) end)
     end
-end
-
--- Resolve the live target-min value every time we need it. Rayfield's
--- config restore is async and callback-firing has edge cases, so always
--- read straight off the flag and fall back to the slot variable.
-local function getTargetMin()
-    local rf = GuiRefs.rayfield
-    local v
-    if rf and rf.Flags and rf.Flags.TargetMinPlayers then
-        v = tonumber(rf.Flags.TargetMinPlayers.CurrentValue)
-    end
-    v = v or tonumber(ServerHop.targetMin) or 1
-    ServerHop.targetMin = v
-    return v
 end
 
 -- HTTP fetch. Stages ordered by what actually survives rate-limits and
@@ -1678,103 +1663,43 @@ local function httpFetch(url)
     return nil, table.concat(errs, " | ")
 end
 
+-- Server picker: fetch pages ordered ascending by player count and
+-- return the first server with ANY open seat. Exactly the model LO
+-- prefers - no min slider, no ceilings, no tier logic.
 local function findEmptiestServer()
-    local minPlayers = getTargetMin()
-
-    -- sortOrder=2 (Desc) on this endpoint actually means "fewest players
-    -- first" because the API sorts by "fillLevel" descending (empty-first).
-    -- sortOrder=1 (Asc) packs you into near-full servers for matchmaking.
-    -- Numeric form avoids the string-rejection some clients see.
     local baseUrl = "https://games.roblox.com/v1/games/"
-        .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true&sortOrder=2"
+        .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
 
-    -- Collect every server with room, then sort ascending and walk
-    -- from least-players upward until we hit one at or above min.
-    -- That's it. No tier gymnastics.
-    local allServers = {}
-
-    local scanned = 0
-    local firstErrLogged = false
     local cursor
-
-    -- MM2 can serve high-playing servers at the top of the listing, so
-    -- paginate deep enough to find emptier ones. Via roproxy this is
-    -- cheap - no rate limit.
-    local pageDelay = 0.15
-    for page = 1, 60 do
+    for page = 1, 10 do
         local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
-        local body, ferr
-        -- Up to 3 tries per page with exponential backoff on 429s.
-        for attempt = 1, 3 do
-            body, ferr = httpFetch(full)
-            if body then break end
-            -- Backoff and retry on any failure (usually 429)
-            task.wait(0.5 * attempt + 0.5)
-            pageDelay = math.min(pageDelay * 1.5, 1.2)
-        end
+        local body, ferr = httpFetch(full)
         if not body then
-            if not firstErrLogged then
-                log(("Server hop: fetch failed p%d: %s"):format(
-                    page, tostring(ferr):sub(1, 160)))
-                firstErrLogged = true
-            end
-            break
+            log(("Server hop: fetch failed p%d: %s"):format(
+                page, tostring(ferr):sub(1, 160)))
+            return nil
         end
-        local decoded
-        local ok2 = pcall(function() decoded = HttpService:JSONDecode(body) end)
-        if not ok2 or not decoded then
-            log(("Server hop: JSON decode failed p%d, body: %s"):format(
-                page, body:sub(1, 120)))
-            break
+        local ok, decoded = pcall(function()
+            return HttpService:JSONDecode(body)
+        end)
+        if not ok or not decoded or not decoded.data then
+            log(("Server hop: bad JSON p%d: %s"):format(page, body:sub(1, 120)))
+            return nil
         end
-        if not decoded.data then
-            log(("Server hop: no 'data' field p%d, body: %s"):format(
-                page, body:sub(1, 160)))
-            break
-        end
-
         for _, s in ipairs(decoded.data) do
-            scanned = scanned + 1
             if s.id ~= game.JobId and s.playing and s.maxPlayers
                and s.playing < s.maxPlayers then
-                table.insert(allServers, s)
+                log(("Server hop: picked %s (%d/%d players)"):format(
+                    s.id, s.playing, s.maxPlayers))
+                return s
             end
         end
-
         cursor = decoded.nextPageCursor
         if not cursor then break end
-        task.wait(pageDelay)
+        task.wait(0.1)
     end
-
-    -- Sort ascending by playing count.
-    table.sort(allServers, function(a, b) return a.playing < b.playing end)
-
-    local lowestSeen = allServers[1] and allServers[1].playing or nil
-    local highestSeen = allServers[#allServers] and allServers[#allServers].playing or nil
-
-    log(("Server hop: scanned %d servers, min=%d, lowest=%s highest=%s"):format(
-        scanned, minPlayers, tostring(lowestSeen), tostring(highestSeen)))
-
-    -- Walk from the least-players end upward and pick the first one at
-    -- or above min. If nothing meets min, pick the single closest one
-    -- we did see (even if it's below min, better than staying stuck).
-    for _, s in ipairs(allServers) do
-        if s.playing >= minPlayers then
-            log(("Server hop: picked %s (%d/%d players)"):format(
-                s.id, s.playing, s.maxPlayers))
-            return s
-        end
-    end
-
-    if #allServers == 0 then
-        log("Server hop: no servers returned at all; staying put")
-        return nil
-    end
-
-    local fallback = allServers[#allServers]  -- highest-playing we saw
-    log(("Server hop: nothing >= min=%d, falling back to %s (%d/%d)"):format(
-        minPlayers, fallback.id, fallback.playing, fallback.maxPlayers))
-    return fallback
+    log("Server hop: no server with room found; staying put")
+    return nil
 end
 
 local function hopServer()
@@ -2093,16 +2018,6 @@ local function buildGui()
         Flag = "HopThreshold",
         Callback = function(v) ServerHop.threshold = v end,
     })
-    Server:CreateSlider({
-        Name = "Target server min players (avoid bot farms)",
-        Range = { 1, 11 },
-        Increment = 1,
-        Suffix = " players",
-        CurrentValue = ServerHop.targetMin,
-        Flag = "TargetMinPlayers",
-        Callback = function(v) ServerHop.targetMin = v end,
-    })
-
     local Debug = Window:CreateTab("Debug", 4483362458)
 
     Debug:CreateLabel("Script version: " .. SCRIPT_VERSION)
@@ -2185,7 +2100,7 @@ local function buildGui()
     -- Rayfield fires each Flag's Callback via task.spawn inside Set during
     -- LoadConfiguration, which is async. Wait for those to settle, then
     -- hydrate one more time with the now-updated CurrentValue so any
-    -- internal state (ServerHop.targetMin, Movement.walkSpeed, etc.) that
+    -- internal state (Movement.walkSpeed, CONFIG sliders, etc.) that
     -- missed the async callback lands on the saved value.
     task.wait(0.6)
     pcall(function()
