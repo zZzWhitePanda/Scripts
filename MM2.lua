@@ -929,9 +929,26 @@ local function mainLoop()
         if not path then
             blacklistCoin(target.instance, 5)
             setStatus("no path, blacklist short")
-            task.wait(0.1)
+            State._pathFails = (State._pathFails or 0) + 1
+            State._pathFailsSince = State._pathFailsSince or tick()
+            -- Cascading failures = character probably stuck in geometry
+            if State._pathFails >= 8 and tick() - State._pathFailsSince < 4 then
+                setStatus("many path fails - backing off / respawn")
+                local _c, humRecover = getCharacter()
+                if humRecover then
+                    pcall(function() humRecover.Health = 0 end)
+                end
+                State.blacklist = {}
+                State._pathFails = 0
+                State._pathFailsSince = nil
+                task.wait(3.0)
+            else
+                task.wait(0.25)
+            end
             continue
         end
+        State._pathFails = 0
+        State._pathFailsSince = nil
 
         local coinStart   = tick()
         local targetInst  = target.instance
@@ -1334,6 +1351,32 @@ LocalPlayer.CharacterAdded:Connect(function()
     applyMovement()
 end)
 
+------------------------------------------------------------------------
+-- Anti-AFK
+------------------------------------------------------------------------
+local AntiAfk = { enabled = false }
+local VirtualUser = game:GetService("VirtualUser")
+
+State.connections.idled = LocalPlayer.Idled:Connect(function()
+    if not AntiAfk.enabled then return end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(15)
+        if AntiAfk.enabled then
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:MouseMove(Vector2.new(math.random(-10, 10), math.random(-10, 10)))
+            end)
+        end
+    end
+end)
+
 local function pollRoundAndCoins()
     local bag
     pcall(function() bag = readBagCount() end)
@@ -1532,6 +1575,12 @@ local function buildGui()
         CurrentValue = false,
         Flag = "Noclip",
         Callback = function(v) NoclipState.enabled = v end,
+    })
+    Move:CreateToggle({
+        Name = "Anti-AFK (stay in server)",
+        CurrentValue = false,
+        Flag = "AntiAfk",
+        Callback = function(v) AntiAfk.enabled = v end,
     })
     Move:CreateSlider({
         Name = "Walk speed",
