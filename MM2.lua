@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.27"
+local SCRIPT_VERSION = "1.28"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1737,9 +1737,17 @@ local function findEmptiestServer()
 
         for _, s in ipairs(decoded.data) do
             scanned = scanned + 1
+            -- Hard ceiling: landing in a server where playing+1 would
+            -- immediately re-trigger auto-hop threshold is a loop. So
+            -- cap at threshold-2 (room to land AND one more without
+            -- re-tripping). If no threshold set, cap at maxPlayers-1.
+            local ceiling = (ServerHop.threshold and ServerHop.threshold > 2)
+                and (ServerHop.threshold - 2)
+                or ((s.maxPlayers or 12) - 1)
             if s.id ~= game.JobId and s.playing and s.maxPlayers
                and s.playing >= minPlayers
-               and s.playing < s.maxPlayers then
+               and s.playing < s.maxPlayers
+               and s.playing <= ceiling then
                 table.insert(anyroom, s)
                 if s.playing <= s.maxPlayers - 2 then
                     table.insert(roomy, s)
@@ -1766,11 +1774,15 @@ local function findEmptiestServer()
     elseif #roomy > 0 then pool, tierName = roomy, "roomy"
     else pool, tierName = anyroom, "anyroom" end
 
-    log(("Server hop: scanned %d, min=%d, emptiest=%d roomy=%d anyroom=%d, bestSeen=%s"):format(
-        scanned, minPlayers, #emptiest, #roomy, #anyroom, tostring(bestSeen)))
+    local ceilingLog = (ServerHop.threshold and ServerHop.threshold > 2)
+        and (ServerHop.threshold - 2) or "none"
+    log(("Server hop: scanned %d, min=%d ceiling=%s, emptiest=%d roomy=%d anyroom=%d, bestSeen=%s"):format(
+        scanned, minPlayers, tostring(ceilingLog),
+        #emptiest, #roomy, #anyroom, tostring(bestSeen)))
 
     if #pool == 0 then
-        log(("Server hop: no server with room above %d players; staying put"):format(minPlayers))
+        log(("Server hop: no server in [%d..%s]; staying put"):format(
+            minPlayers, tostring(ceilingLog)))
         return nil
     end
 
