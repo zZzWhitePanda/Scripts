@@ -128,6 +128,10 @@ local CONFIG = {
     TRACKING_MAX_DISTANCE = 300,
     AUTO_RESPAWN_AT_CAP   = false,
 
+    -- Auto-reset if map name contains any of these (case-insensitive)
+    SKIP_GAMEMODE_ENABLED = false,
+    SKIP_GAMEMODE_PATTERNS = { "6v6" },
+
     -- In-game bag counter paths (per currency type)
     BAG_LABEL_PATHS = {
         { "MainGUI", "Game", "CoinBags", "Container", "Coin",      "CurrencyFrame", "Icon", "Coins" },
@@ -894,8 +898,33 @@ local function mainLoop()
         State._roundEnteredAt = State._roundEnteredAt or tick()
         if bagNow ~= nil and not State._wasInRound then
             State._roundEnteredAt = tick()
+            State._skippedThisRound = false
         end
         State._wasInRound = (bagNow ~= nil)
+
+        -- Auto-skip unwanted gamemodes (scan workspace child names)
+        if CONFIG.SKIP_GAMEMODE_ENABLED and not State._skippedThisRound then
+            local matched
+            for _, child in ipairs(Workspace:GetChildren()) do
+                local n = string.lower(child.Name)
+                for _, pat in ipairs(CONFIG.SKIP_GAMEMODE_PATTERNS or {}) do
+                    if pat ~= "" and string.find(n, string.lower(pat), 1, true) then
+                        matched = child.Name; break
+                    end
+                end
+                if matched then break end
+            end
+            if matched then
+                setStatus("skipping gamemode: " .. matched)
+                State._skippedThisRound = true
+                local _c, humSkip = getCharacter()
+                if humSkip then
+                    pcall(function() humSkip.Health = 0 end)
+                end
+                task.wait(2.0)
+                continue
+            end
+        end
 
         -- Round-end detection (coin list empty for N seconds)
         if #State.coins == 0 then
@@ -1639,6 +1668,28 @@ local function buildGui()
         CurrentValue = CONFIG.AUTO_RESPAWN_AT_CAP,
         Flag = "AutoRespawnCap",
         Callback = function(v) CONFIG.AUTO_RESPAWN_AT_CAP = v end,
+    })
+
+    Main:CreateToggle({
+        Name = "Auto-skip gamemode (reset into lobby)",
+        CurrentValue = CONFIG.SKIP_GAMEMODE_ENABLED,
+        Flag = "SkipGamemode",
+        Callback = function(v) CONFIG.SKIP_GAMEMODE_ENABLED = v end,
+    })
+    Main:CreateInput({
+        Name = "Skip if map name contains (comma-separated)",
+        PlaceholderText = "6v6, Snowglobe, ...",
+        CurrentValue = table.concat(CONFIG.SKIP_GAMEMODE_PATTERNS or {}, ", "),
+        RemoveTextAfterFocusLost = false,
+        Flag = "SkipGamemodePatterns",
+        Callback = function(txt)
+            local list = {}
+            for s in string.gmatch(txt or "", "([^,]+)") do
+                local trimmed = s:match("^%s*(.-)%s*$")
+                if trimmed ~= "" then table.insert(list, trimmed) end
+            end
+            CONFIG.SKIP_GAMEMODE_PATTERNS = list
+        end,
     })
 
     local Stats = Window:CreateTab("Stats", 4483362458)
