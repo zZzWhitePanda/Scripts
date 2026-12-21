@@ -1426,6 +1426,15 @@ local function applyMovement()
     if not hum then return end
     pcall(function() hum.WalkSpeed  = Movement.walkSpeed end)
     pcall(function() hum.JumpPower  = Movement.jumpPower end)
+    -- Trusses hijack pathing (bot clings and can't get down).
+    -- Disable the Climbing state so trusses act like regular geometry.
+    pcall(function()
+        hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
+        -- If already climbing (edge case), knock us out of it
+        if hum:GetState() == Enum.HumanoidStateType.Climbing then
+            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end
+    end)
 end
 
 LocalPlayer.CharacterAdded:Connect(function()
@@ -1434,6 +1443,12 @@ LocalPlayer.CharacterAdded:Connect(function()
     State._pathFails = 0
     State._pathFailsSince = nil
     State._roundEnteredAt = tick()
+end)
+
+-- Apply to current character immediately too (script just loaded)
+task.spawn(function()
+    task.wait(0.3)
+    applyMovement()
 end)
 
 ------------------------------------------------------------------------
