@@ -425,7 +425,68 @@ State = {
     lastStatus      = "idle",
     connections     = {},
     hasElite        = false,
+
+    -- Stats
+    scriptStartedAt = tick(),
+    totalRunTime    = 0,
+    runStartedAt    = nil,
+    totalCoins      = 0,
+    roundsPlayed    = 0,
+    inRound         = false,
+    sessionStart    = tick(),
 }
+
+local function getTotalRunTime()
+    local base = State.totalRunTime or 0
+    if State.runStartedAt then
+        base = base + (tick() - State.runStartedAt)
+    end
+    return base
+end
+
+local function formatDuration(sec)
+    sec = math.max(0, math.floor(sec or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return ("%d:%02d:%02d"):format(h, m, s)
+    end
+    return ("%02d:%02d"):format(m, s)
+end
+
+local function isRoundMapName(name)
+    for _, n in ipairs(CONFIG.ROUND_MAP_NAMES or {}) do
+        if name == n then return true end
+    end
+    return false
+end
+
+local function initRoundHook()
+    local function check()
+        local present = false
+        for _, child in ipairs(Workspace:GetChildren()) do
+            if isRoundMapName(child.Name) then
+                present = true
+                break
+            end
+        end
+        if present and not State.inRound then
+            State.inRound = true
+            State.roundsPlayed = (State.roundsPlayed or 0) + 1
+        elseif not present and State.inRound then
+            State.inRound = false
+        end
+    end
+    check()
+    State.connections.roundAdded = Workspace.ChildAdded:Connect(function(c)
+        if isRoundMapName(c.Name) then check() end
+    end)
+    State.connections.roundRemoved = Workspace.ChildRemoved:Connect(function(c)
+        if isRoundMapName(c.Name) then check() end
+    end)
+end
+initRoundHook()
 
 local function detectElite()
     task.spawn(function()
@@ -1083,6 +1144,29 @@ local function updateGuiStatus()
             GuiRefs.targetLabel:Set(("Target: %s"):format(
                 State.currentTarget and State.currentTarget.Name or "-"))
         end
+
+        if GuiRefs.statRuntime then
+            local run = getTotalRunTime()
+            local uptime = tick() - (State.sessionStart or tick())
+            local rounds = State.roundsPlayed or 0
+            local coins  = State.totalCoins or 0
+            local avg    = rounds > 0 and (coins / rounds) or 0
+            local rate   = run > 0 and (coins / (run / 60)) or 0
+            local bag    = readBagCount()
+
+            GuiRefs.statRuntime:Set(("Run time: %s%s"):format(
+                formatDuration(run),
+                State.runStartedAt and "" or "  (paused)"))
+            GuiRefs.statSession:Set(("Script uptime: %s"):format(formatDuration(uptime)))
+            GuiRefs.statCoins:Set(("Total coins: %d"):format(coins))
+            GuiRefs.statRounds:Set(("Rounds played: %d"):format(rounds))
+            GuiRefs.statAvg:Set(("Avg coins/round: %.1f"):format(avg))
+            GuiRefs.statRate:Set(("Coins/min: %.1f"):format(rate))
+            GuiRefs.statBag:Set(("Bag: %s / %d"):format(
+                tostring(bag or "?"), CONFIG.MAX_OWN_COLLECTS or 50))
+            GuiRefs.statElite:Set(("Elite: %s"):format(State.hasElite and "yes" or "no"))
+            GuiRefs.statRoundState:Set(("In round: %s"):format(State.inRound and "yes" or "no"))
+        end
     end)
 end
 
@@ -1228,6 +1312,30 @@ local function buildGui()
         end,
     })
 
+    local Stats = Window:CreateTab("Stats", 4483362458)
+
+    GuiRefs.statRuntime     = Stats:CreateLabel("Run time: 00:00")
+    GuiRefs.statSession     = Stats:CreateLabel("Script uptime: 00:00")
+    GuiRefs.statCoins       = Stats:CreateLabel("Total coins: 0")
+    GuiRefs.statRounds      = Stats:CreateLabel("Rounds played: 0")
+    GuiRefs.statAvg         = Stats:CreateLabel("Avg coins/round: 0")
+    GuiRefs.statRate        = Stats:CreateLabel("Coins/min: 0.0")
+    GuiRefs.statBag         = Stats:CreateLabel("Bag: ? / 50")
+    GuiRefs.statElite       = Stats:CreateLabel("Elite: unknown")
+    GuiRefs.statRoundState  = Stats:CreateLabel("In round: no")
+
+    Stats:CreateButton({
+        Name = "Reset stats",
+        Callback = function()
+            State.totalRunTime = 0
+            State.runStartedAt = State.running and tick() or nil
+            State.totalCoins   = 0
+            State.roundsPlayed = 0
+            State.sessionStart = tick()
+            safeNotify({ Title = "Stats", Content = "Reset", Duration = 2 })
+        end,
+    })
+
     GuiRefs.window = Window
     GuiRefs.rayfield = rf
     log("Rayfield window created")
@@ -1258,6 +1366,7 @@ function hookCoinRemoval()
         end
         if counted then
             State.ownCollects = State.ownCollects + 1
+            State.totalCoins  = (State.totalCoins or 0) + 1
         end
         State.pendingOwn[inst] = nil
         for _, c in ipairs(State.coins) do
@@ -1277,6 +1386,7 @@ AutoWalk = {}
 function AutoWalk.start()
     if State.running then return end
     State.running = true
+    State.runStartedAt = tick()
     State.mapRoot = findMapRoot()
     refreshCoins()
     hookCoinRemoval()
@@ -1286,6 +1396,10 @@ end
 
 function AutoWalk.stop()
     State.running = false
+    if State.runStartedAt then
+        State.totalRunTime = (State.totalRunTime or 0) + (tick() - State.runStartedAt)
+        State.runStartedAt = nil
+    end
     local _, hum = getCharacter()
     if hum then
         hum:MoveTo(hum.RootPart and hum.RootPart.Position or Vector3.new())
