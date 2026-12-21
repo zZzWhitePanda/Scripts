@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.30"
+local SCRIPT_VERSION = "1.31"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -883,7 +883,9 @@ local function walkPath(path, shouldAbort)
             end
 
             -- Stuck detection: if HRP hasn't moved > STUCK_DISTANCE within STUCK_WINDOW,
-            -- try a jump; if still stuck 0.5s later, abort so we recompute the path.
+            -- try a jump; if still stuck, back up a few studs then abort so
+            -- a fresh path can be computed from somewhere the pathfinder
+            -- isn't jammed into a corner at.
             local curPos = hrp.Position
             if (curPos - stuckRef).Magnitude > (CONFIG.STUCK_DISTANCE or 1.5) then
                 stuckRef    = curPos
@@ -895,6 +897,16 @@ local function walkPath(path, shouldAbort)
                     stuckJumped = true
                     forceJump(hum)
                 elseif stuckDur > ((CONFIG.STUCK_WINDOW or 1.2) + 0.5) then
+                    -- Retreat: back up ~6 studs (and lean sideways randomly
+                    -- so corner-geometry doesn't re-trap the same direction).
+                    local look = hrp.CFrame.LookVector
+                    local right = hrp.CFrame.RightVector
+                    local sideways = (math.random() < 0.5 and 1 or -1) * 3
+                    local retreatTo = hrp.Position
+                                    - look * 6
+                                    + right * sideways
+                    pcall(function() hum:MoveTo(retreatTo) end)
+                    task.wait(0.6)
                     State.currentPath = nil
                     return false
                 end
