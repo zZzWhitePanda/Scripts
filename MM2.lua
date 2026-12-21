@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.28"
+local SCRIPT_VERSION = "1.29"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1688,16 +1688,14 @@ local function findEmptiestServer()
     local baseUrl = "https://games.roblox.com/v1/games/"
         .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true&sortOrder=2"
 
-    -- Three tiers of "qualifying" - we prefer wide-open servers but
-    -- fall back to anything with room if the preferred window is empty.
-    local emptiest = {}  -- playing in [min .. maxPlayers-4] (4+ open seats)
-    local roomy    = {}  -- playing in [min .. maxPlayers-2] (2+ open seats)
-    local anyroom  = {}  -- playing in [min .. maxPlayers-1] (1+ open seat)
+    -- Collect every server with room, then sort ascending and walk
+    -- from least-players upward until we hit one at or above min.
+    -- That's it. No tier gymnastics.
+    local allServers = {}
 
     local scanned = 0
     local firstErrLogged = false
     local cursor
-    local bestSeen
 
     -- MM2 can serve high-playing servers at the top of the listing, so
     -- paginate deep enough to find emptier ones. Via roproxy this is
@@ -1737,62 +1735,46 @@ local function findEmptiestServer()
 
         for _, s in ipairs(decoded.data) do
             scanned = scanned + 1
-            -- Hard ceiling: landing in a server where playing+1 would
-            -- immediately re-trigger auto-hop threshold is a loop. So
-            -- cap at threshold-2 (room to land AND one more without
-            -- re-tripping). If no threshold set, cap at maxPlayers-1.
-            local ceiling = (ServerHop.threshold and ServerHop.threshold > 2)
-                and (ServerHop.threshold - 2)
-                or ((s.maxPlayers or 12) - 1)
             if s.id ~= game.JobId and s.playing and s.maxPlayers
-               and s.playing >= minPlayers
-               and s.playing < s.maxPlayers
-               and s.playing <= ceiling then
-                table.insert(anyroom, s)
-                if s.playing <= s.maxPlayers - 2 then
-                    table.insert(roomy, s)
-                end
-                if s.playing <= s.maxPlayers - 4 then
-                    table.insert(emptiest, s)
-                end
-                if not bestSeen or s.playing < bestSeen then
-                    bestSeen = s.playing
-                end
+               and s.playing < s.maxPlayers then
+                table.insert(allServers, s)
             end
         end
-
-        -- Short-circuit once the emptiest tier has a healthy pool.
-        if #emptiest >= 20 then break end
 
         cursor = decoded.nextPageCursor
         if not cursor then break end
         task.wait(pageDelay)
     end
 
-    local pool, tierName
-    if #emptiest > 0 then pool, tierName = emptiest, "emptiest"
-    elseif #roomy > 0 then pool, tierName = roomy, "roomy"
-    else pool, tierName = anyroom, "anyroom" end
+    -- Sort ascending by playing count.
+    table.sort(allServers, function(a, b) return a.playing < b.playing end)
 
-    local ceilingLog = (ServerHop.threshold and ServerHop.threshold > 2)
-        and (ServerHop.threshold - 2) or "none"
-    log(("Server hop: scanned %d, min=%d ceiling=%s, emptiest=%d roomy=%d anyroom=%d, bestSeen=%s"):format(
-        scanned, minPlayers, tostring(ceilingLog),
-        #emptiest, #roomy, #anyroom, tostring(bestSeen)))
+    local lowestSeen = allServers[1] and allServers[1].playing or nil
+    local highestSeen = allServers[#allServers] and allServers[#allServers].playing or nil
 
-    if #pool == 0 then
-        log(("Server hop: no server in [%d..%s]; staying put"):format(
-            minPlayers, tostring(ceilingLog)))
+    log(("Server hop: scanned %d servers, min=%d, lowest=%s highest=%s"):format(
+        scanned, minPlayers, tostring(lowestSeen), tostring(highestSeen)))
+
+    -- Walk from the least-players end upward and pick the first one at
+    -- or above min. If nothing meets min, pick the single closest one
+    -- we did see (even if it's below min, better than staying stuck).
+    for _, s in ipairs(allServers) do
+        if s.playing >= minPlayers then
+            log(("Server hop: picked %s (%d/%d players)"):format(
+                s.id, s.playing, s.maxPlayers))
+            return s
+        end
+    end
+
+    if #allServers == 0 then
+        log("Server hop: no servers returned at all; staying put")
         return nil
     end
 
-    -- Sort ascending and random-pick from the 5 lowest in the chosen tier.
-    table.sort(pool, function(a, b) return a.playing < b.playing end)
-    local cap = math.min(5, #pool)
-    local pick = pool[math.random(1, cap)]
-    log(("Server hop: picked %s (%d/%d players, tier=%s, from %d)"):format(
-        pick.id, pick.playing, pick.maxPlayers, tierName, #pool))
-    return pick
+    local fallback = allServers[#allServers]  -- highest-playing we saw
+    log(("Server hop: nothing >= min=%d, falling back to %s (%d/%d)"):format(
+        minPlayers, fallback.id, fallback.playing, fallback.maxPlayers))
+    return fallback
 end
 
 local function hopServer()
