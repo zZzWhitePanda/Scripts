@@ -1026,7 +1026,12 @@ local function mainLoop()
                         reached = true; break
                     end
                     local cur = hrpDirect.Position
-                    if (cur - target.position).Magnitude < (CONFIG.COLLECTION_RADIUS or 2.5) then
+                    local closeEnough = (cur - target.position).Magnitude < (CONFIG.COLLECTION_RADIUS or 2.5)
+                    -- Require line-of-sight so we don't "reach" a coin through a wall
+                    local canSee = closeEnough and hasLineOfSight(
+                        cur + Vector3.new(0, 2, 0),
+                        target.position + Vector3.new(0, 1, 0))
+                    if closeEnough and canSee then
                         State.pendingOwn[target.instance] = tick() + 5.0
                         -- Optimistic removal so we don't re-target the same coin
                         -- while the server's DescendantRemoving signal catches up.
@@ -1080,8 +1085,14 @@ local function mainLoop()
             if not hrpNow then return false end
             local directDist = (primary.Position - hrpNow.Position).Magnitude
             if directDist < (CONFIG.COLLECTION_RADIUS or 5) then
-                State.pendingOwn[targetInst] = tick() + 5.0
-                collected = true; return true
+                -- LOS check: a wall-separated coin is not actually reachable
+                local canSee = hasLineOfSight(
+                    hrpNow.Position + Vector3.new(0, 2, 0),
+                    primary.Position + Vector3.new(0, 1, 0))
+                if canSee then
+                    State.pendingOwn[targetInst] = tick() + 5.0
+                    collected = true; return true
+                end
             end
             local curEff = effectiveDistance(hrpNow.Position, primary.Position)
             local nearest = nearestCoin(hrpNow.Position)
