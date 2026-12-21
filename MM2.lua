@@ -67,7 +67,16 @@ local CONFIG = {
 
     -- Pathfinding
     AGENT = {
-        AgentRadius      = 3,
+        AgentRadius      = 2,
+        AgentHeight      = 5,
+        AgentCanJump     = true,
+        AgentJumpHeight  = 12,
+        AgentMaxSlope    = 60,
+        WaypointSpacing  = 3,
+        Costs = { Plastic = 1, Grass = 1, Wood = 1, Water = 10 },
+    },
+    AGENT_RETRY = {
+        AgentRadius      = 1.2,
         AgentHeight      = 5,
         AgentCanJump     = true,
         AgentJumpHeight  = 12,
@@ -392,8 +401,8 @@ end
 ------------------------------------------------------------------------
 -- Pathfinding
 ------------------------------------------------------------------------
-local function computePath(fromPos, toPos)
-    local path = PathfindingService:CreatePath(CONFIG.AGENT)
+local function tryCompute(agent, fromPos, toPos)
+    local path = PathfindingService:CreatePath(agent)
     local ok, err = pcall(function()
         path:ComputeAsync(fromPos, toPos)
     end)
@@ -404,6 +413,19 @@ local function computePath(fromPos, toPos)
     if path.Status ~= Enum.PathStatus.Success then
         return nil
     end
+    return path
+end
+
+local function computePath(fromPos, toPos)
+    -- Primary
+    local path = tryCompute(CONFIG.AGENT, fromPos, toPos)
+    if path then return path end
+    -- Retry with a skinnier agent for tight gaps
+    path = tryCompute(CONFIG.AGENT_RETRY, fromPos, toPos)
+    if path then return path end
+    -- Last resort: path to a point slightly above the coin (in case endpoint is in a wall)
+    local lifted = toPos + Vector3.new(0, 3, 0)
+    path = tryCompute(CONFIG.AGENT_RETRY, fromPos, lifted)
     return path
 end
 
