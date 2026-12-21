@@ -442,6 +442,7 @@ State = {
     mapRoot         = nil,
     coins           = {},
     blacklist       = {},
+    attemptedCoins  = {},
     currentTarget   = nil,
     coinsCollected  = 0,
     lastStatus      = "idle",
@@ -519,12 +520,21 @@ local function pruneBlacklist()
 end
 
 local function isBlacklisted(inst)
+    if State.attemptedCoins and State.attemptedCoins[inst] then
+        return true
+    end
     local t = State.blacklist[inst]
     return t and tick() < t
 end
 
 local function blacklistCoin(inst, dur)
     State.blacklist[inst] = tick() + (dur or CONFIG.BLACKLIST_TIME)
+end
+
+local function markAttempted(inst)
+    if not inst then return end
+    State.attemptedCoins = State.attemptedCoins or {}
+    State.attemptedCoins[inst] = true
 end
 
 local function refreshCoins()
@@ -858,6 +868,7 @@ local function mainLoop()
         if bagNow == nil then
             setStatus("no round - waiting")
             State.coins = {}
+            State.attemptedCoins = {}
             State._pathFails = 0
             State._pathFailsSince = nil
             task.wait(1.0)
@@ -922,6 +933,7 @@ local function mainLoop()
         end
 
         State.currentTarget = target.instance
+        markAttempted(target.instance)
 
         -- Direct-walk shortcut for very close targets: skip pathfinding entirely
         -- (pathfinder often detours around low furniture it could just walk/jump over).
@@ -1845,6 +1857,7 @@ function hookCoinRemoval()
     if not hookTarget then return end
     State.connections.coinRemoved = hookTarget.DescendantRemoving:Connect(function(inst)
         State.failureCount[inst] = nil
+        if State.attemptedCoins then State.attemptedCoins[inst] = nil end
         -- Ownership detect: pending-own (primary) or 7-stud proximity (fallback)
         local counted = false
         local pendExp = State.pendingOwn[inst]
