@@ -67,7 +67,7 @@ local CONFIG = {
 
     -- Pathfinding
     AGENT = {
-        AgentRadius      = 2,
+        AgentRadius      = 3,
         AgentHeight      = 5,
         AgentCanJump     = true,
         AgentJumpHeight  = 12,
@@ -705,6 +705,9 @@ local function walkPath(path, shouldAbort)
         local t0 = tick()
         local lastCheck = 0
         local triedPanicJump = false
+        local stuckRef = hrp.Position
+        local stuckSince = t0
+        local stuckJumped = false
         while not done do
             if not State.running then State.currentPath = nil; return false end
             local now = tick()
@@ -716,6 +719,25 @@ local function walkPath(path, shouldAbort)
                 State.currentPath = nil
                 return false
             end
+
+            -- Stuck detection: if HRP hasn't moved > STUCK_DISTANCE within STUCK_WINDOW,
+            -- try a jump; if still stuck 0.5s later, abort so we recompute the path.
+            local curPos = hrp.Position
+            if (curPos - stuckRef).Magnitude > (CONFIG.STUCK_DISTANCE or 1.5) then
+                stuckRef    = curPos
+                stuckSince  = now
+                stuckJumped = false
+            else
+                local stuckDur = now - stuckSince
+                if (not stuckJumped) and stuckDur > (CONFIG.STUCK_WINDOW or 1.2) then
+                    stuckJumped = true
+                    forceJump(hum)
+                elseif stuckDur > ((CONFIG.STUCK_WINDOW or 1.2) + 0.5) then
+                    State.currentPath = nil
+                    return false
+                end
+            end
+
             if shouldAbort and (now - lastCheck > 0.15) then
                 lastCheck = now
                 if shouldAbort() then
@@ -812,12 +834,6 @@ local function mainLoop()
 
         State.currentTarget = target.instance
         setStatus("pathing to " .. target.instance.Name)
-
-        -- Momentum bridge: start walking while we wait for ComputeAsync
-        do
-            local _, humPre = getCharacter()
-            if humPre then humPre:MoveTo(target.position) end
-        end
 
         local path = computePath(myPos, target.position)
         if not path then
