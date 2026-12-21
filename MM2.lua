@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.23"
+local SCRIPT_VERSION = "1.24"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1642,37 +1642,62 @@ local function getTargetMin()
     return v
 end
 
--- HTTP fetch. Native request() rate-limits aggressively (429 after
--- ~300 results on games.roblox.com), so we try the roproxy mirror
--- first - it has no per-user rate limit and happily serves the full
--- public-servers listing. Fall back to native on proxy failure.
+-- HTTP fetch with staged fallbacks and per-stage error reporting so
+-- we actually see which layer died.
 local function httpFetch(url)
     local proxyUrl = url:gsub("games%.roblox%.com", "games.roproxy.com")
+    local errs = {}
 
-    -- 1. game:HttpGet on roproxy (primary, no rate limit)
-    local ok, body = pcall(function() return game:HttpGet(proxyUrl) end)
-    if ok and type(body) == "string" and #body > 0 then return body end
-
-    -- 2. native executor request on original (last resort, rate-limited)
     local nativeReq = (syn and syn.request)
                    or (http and http.request)
                    or (fluxus and fluxus.request)
                    or http_request
                    or request
+
+    -- Stage 1: native request on roproxy (best: no rate limit, returns
+    -- status + body on 4xx instead of throwing).
     if nativeReq then
-        local ok2, res = pcall(function()
-            return nativeReq({ Url = url, Method = "GET" })
+        local ok, res = pcall(function()
+            return nativeReq({
+                Url = proxyUrl,
+                Method = "GET",
+                Headers = { ["User-Agent"] = "Roblox/WinInet" },
+            })
         end)
-        if ok2 and res and (res.StatusCode == 200 or res.Success) and res.Body then
+        if ok and res and res.StatusCode == 200 and res.Body and #res.Body > 0 then
             return res.Body
+        end
+        if ok and res then
+            errs[#errs+1] = ("proxy-native %s"):format(tostring(res.StatusCode))
+        else
+            errs[#errs+1] = ("proxy-native err: %s"):format(tostring(res):sub(1, 60))
         end
     end
 
-    -- 3. game:HttpGet on original (last-last resort)
-    local ok3, body3 = pcall(function() return game:HttpGet(url) end)
-    if ok3 and type(body3) == "string" and #body3 > 0 then return body3 end
+    -- Stage 2: game:HttpGet on roproxy (throws on non-2xx).
+    local ok2, body2 = pcall(function() return game:HttpGet(proxyUrl) end)
+    if ok2 and type(body2) == "string" and #body2 > 0 then return body2 end
+    errs[#errs+1] = ("proxy-get: %s"):format(tostring(body2):sub(1, 60))
 
-    return nil, "proxy: " .. tostring(body or "nil")
+    -- Stage 3: native request on original Roblox endpoint.
+    if nativeReq then
+        local ok3, res3 = pcall(function()
+            return nativeReq({ Url = url, Method = "GET" })
+        end)
+        if ok3 and res3 and res3.StatusCode == 200 and res3.Body then
+            return res3.Body
+        end
+        if ok3 and res3 then
+            errs[#errs+1] = ("rblx-native %s"):format(tostring(res3.StatusCode))
+        end
+    end
+
+    -- Stage 4: last-resort game:HttpGet on original.
+    local ok4, body4 = pcall(function() return game:HttpGet(url) end)
+    if ok4 and type(body4) == "string" and #body4 > 0 then return body4 end
+    errs[#errs+1] = ("rblx-get: %s"):format(tostring(body4):sub(1, 60))
+
+    return nil, table.concat(errs, " | ")
 end
 
 local function findEmptiestServer()
