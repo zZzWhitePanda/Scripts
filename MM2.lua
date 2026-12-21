@@ -2,6 +2,13 @@
 -- MM2 Legit Auto Farm
 
 ------------------------------------------------------------------------
+-- Wait for game to finish loading (auto-exec can fire pre-load)
+------------------------------------------------------------------------
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+------------------------------------------------------------------------
 -- Previous-instance cleanup
 ------------------------------------------------------------------------
 if _G.MM2AutoToken_Cleanup then
@@ -20,6 +27,14 @@ local Workspace         = game:GetService("Workspace")
 local MarketplaceService = game:GetService("MarketplaceService")
 
 local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+if not LocalPlayer then
+    repeat task.wait() until Players.LocalPlayer
+    LocalPlayer = Players.LocalPlayer
+end
 
 ------------------------------------------------------------------------
 -- Config
