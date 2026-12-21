@@ -1238,17 +1238,21 @@ LocalPlayer.CharacterAdded:Connect(function()
 end)
 
 local function pollRoundAndCoins()
-    local mapNow
-    pcall(function() mapNow = findMapRoot() end)
-    if mapNow and not State.inRound then
-        State.inRound = true
-        State.roundsPlayed = (State.roundsPlayed or 0) + 1
-    elseif not mapNow and State.inRound then
-        State.inRound = false
-    end
-
     local bag
     pcall(function() bag = readBagCount() end)
+
+    -- Round signal: bag labels only exist while a round is active
+    local nowInRound = (bag ~= nil)
+    if nowInRound and not State.inRound then
+        State.inRound = true
+        State.roundsPlayed = (State.roundsPlayed or 0) + 1
+        State.lastBagCount = bag
+    elseif (not nowInRound) and State.inRound then
+        State.inRound = false
+        State.lastBagCount = nil
+    end
+
+    -- Live total-coins via bag delta (never decrements)
     if bag then
         local last = State.lastBagCount
         if last and bag > last then
@@ -1259,7 +1263,6 @@ local function pollRoundAndCoins()
 end
 
 local function updateGuiStatus()
-    pollRoundAndCoins()
     pcall(function()
         local bag = readBagCount()
 
@@ -1656,6 +1659,11 @@ State.connections.heartbeat = RunService.Heartbeat:Connect(function()
     local now = tick()
     State._lastGuiTick = State._lastGuiTick or 0
     State._lastRescan  = State._lastRescan  or 0
+    State._lastRoundPoll = State._lastRoundPoll or 0
+    if now - State._lastRoundPoll > 0.5 then
+        State._lastRoundPoll = now
+        pcall(pollRoundAndCoins)
+    end
     if now - State._lastGuiTick > 0.25 then
         State._lastGuiTick = now
         updateGuiStatus()
