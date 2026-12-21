@@ -522,13 +522,35 @@ end
 local LOS_PARAMS = RaycastParams.new()
 LOS_PARAMS.FilterType  = Enum.RaycastFilterType.Exclude
 LOS_PARAMS.IgnoreWater = true
+
+local function buildLosFilter()
+    local filter = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then table.insert(filter, p.Character) end
+    end
+    for _, c in ipairs(State.coins or {}) do
+        if c.instance then table.insert(filter, c.instance) end
+    end
+    return filter
+end
+
 local function hasLineOfSight(fromPos, targetPos)
-    local char = LocalPlayer.Character
-    LOS_PARAMS.FilterDescendantsInstances = char and { char } or {}
     local dir = targetPos - fromPos
-    local hit = Workspace:Raycast(fromPos, dir, LOS_PARAMS)
-    if not hit then return true end
-    return (hit.Position - targetPos).Magnitude < 3
+    local filter = buildLosFilter()
+    -- Walk through non-collidable hits so trigger volumes / decorations
+    -- don't fake-block the sightline.
+    for _ = 1, 4 do
+        LOS_PARAMS.FilterDescendantsInstances = filter
+        local hit = Workspace:Raycast(fromPos, dir, LOS_PARAMS)
+        if not hit then return true end
+        if (hit.Position - targetPos).Magnitude < 3 then return true end
+        if hit.Instance and not hit.Instance.CanCollide then
+            table.insert(filter, hit.Instance)
+        else
+            return false
+        end
+    end
+    return false
 end
 
 local LOS_BLOCKED_MULT = 2.2
