@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.22"
+local SCRIPT_VERSION = "1.23"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1642,52 +1642,56 @@ local function getTargetMin()
     return v
 end
 
--- HTTP fetch that tries the executor's native request() first (works
--- around domain restrictions game:HttpGet runs into), then falls back
--- to game:HttpGet, then to the roproxy mirror. Returns body string or
--- (nil, reason).
+-- HTTP fetch. Native request() rate-limits aggressively (429 after
+-- ~300 results on games.roblox.com), so we try the roproxy mirror
+-- first - it has no per-user rate limit and happily serves the full
+-- public-servers listing. Fall back to native on proxy failure.
 local function httpFetch(url)
+    local proxyUrl = url:gsub("games%.roblox%.com", "games.roproxy.com")
+
+    -- 1. game:HttpGet on roproxy (primary, no rate limit)
+    local ok, body = pcall(function() return game:HttpGet(proxyUrl) end)
+    if ok and type(body) == "string" and #body > 0 then return body end
+
+    -- 2. native executor request on original (last resort, rate-limited)
     local nativeReq = (syn and syn.request)
                    or (http and http.request)
                    or (fluxus and fluxus.request)
                    or http_request
                    or request
     if nativeReq then
-        local ok, res = pcall(function()
+        local ok2, res = pcall(function()
             return nativeReq({ Url = url, Method = "GET" })
         end)
-        if ok and res and (res.StatusCode == 200 or res.Success) and res.Body then
+        if ok2 and res and (res.StatusCode == 200 or res.Success) and res.Body then
             return res.Body
         end
-        if ok and res then
-            local sc = tostring(res.StatusCode or "?")
-            if res.Body and #res.Body > 0 then
-                return nil, "native " .. sc .. " body=" .. res.Body:sub(1, 80)
-            end
-            return nil, "native status=" .. sc
-        end
     end
-    local ok, body = pcall(function() return game:HttpGet(url) end)
-    if ok and type(body) == "string" and #body > 0 then return body end
-    local proxyUrl = url:gsub("games%.roblox%.com", "games.roproxy.com")
-    local ok2, body2 = pcall(function() return game:HttpGet(proxyUrl) end)
-    if ok2 and type(body2) == "string" and #body2 > 0 then return body2 end
-    return nil, tostring(body or "") .. " / proxy: " .. tostring(body2 or "")
+
+    -- 3. game:HttpGet on original (last-last resort)
+    local ok3, body3 = pcall(function() return game:HttpGet(url) end)
+    if ok3 and type(body3) == "string" and #body3 > 0 then return body3 end
+
+    return nil, "proxy: " .. tostring(body or "nil")
 end
 
 local function findEmptiestServer()
     local minPlayers = getTargetMin()
-    local softFloor  = minPlayers + 2
+    -- At min=1 the user just wants a non-empty server; don't bump the
+    -- soft floor past their intent.
+    local softFloor  = (minPlayers <= 1) and minPlayers or (minPlayers + 2)
 
     local baseUrl = "https://games.roblox.com/v1/games/"
-        .. game.PlaceId .. "/servers/Public?limit=100"
+        .. game.PlaceId .. "/servers/Public?limit=100&excludeFullGames=true"
 
     local strict, loose = {}, {}
     local scanned = 0
     local firstErrLogged = false
     local cursor
 
-    for page = 1, 50 do
+    -- MM2 has thousands of ghost servers at the top of the listing, so
+    -- allow deep pagination. Via roproxy this is cheap - no rate limit.
+    for page = 1, 100 do
         local full = baseUrl .. (cursor and ("&cursor=" .. cursor) or "")
         local body, ferr = httpFetch(full)
         if not body then
