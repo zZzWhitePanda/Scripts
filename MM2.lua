@@ -854,6 +854,23 @@ local function mainLoop()
             State.ownCollects = bagNow
         end
 
+        -- No round active? (bag UI only exists in-round) -> idle, don't scan
+        if bagNow == nil then
+            setStatus("no round - waiting")
+            State.coins = {}
+            State._pathFails = 0
+            State._pathFailsSince = nil
+            task.wait(1.0)
+            continue
+        end
+
+        -- Just-entered-round grace: don't trigger path-fail respawn for 3s
+        State._roundEnteredAt = State._roundEnteredAt or tick()
+        if bagNow ~= nil and not State._wasInRound then
+            State._roundEnteredAt = tick()
+        end
+        State._wasInRound = (bagNow ~= nil)
+
         -- Round-end detection (coin list empty for N seconds)
         if #State.coins == 0 then
             State.emptyCoinsSince = State.emptyCoinsSince or tick()
@@ -957,8 +974,13 @@ local function mainLoop()
             setStatus("no path, blacklist short")
             State._pathFails = (State._pathFails or 0) + 1
             State._pathFailsSince = State._pathFailsSince or tick()
-            -- Cascading failures = character probably stuck in geometry
-            if State._pathFails >= 8 and tick() - State._pathFailsSince < 4 then
+            -- Cascading failures = character probably stuck in geometry.
+            -- Skip auto-respawn in the first 5 seconds of a round (map may
+            -- still be loading, pathfinder returns transient fails).
+            local sinceRoundStart = tick() - (State._roundEnteredAt or 0)
+            if State._pathFails >= 8
+               and tick() - State._pathFailsSince < 4
+               and sinceRoundStart > 5 then
                 setStatus("many path fails - backing off / respawn")
                 local _c, humRecover = getCharacter()
                 if humRecover then
@@ -1375,6 +1397,9 @@ end
 LocalPlayer.CharacterAdded:Connect(function()
     task.wait(0.5)
     applyMovement()
+    State._pathFails = 0
+    State._pathFailsSince = nil
+    State._roundEnteredAt = tick()
 end)
 
 ------------------------------------------------------------------------
