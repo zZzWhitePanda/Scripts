@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.37"
+local SCRIPT_VERSION = "1.38"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -2466,8 +2466,21 @@ State.connections.heartbeat = RunService.Heartbeat:Connect(function()
 end)
 
 task.spawn(function()
+    -- Double-inject race window: two inject sources (auto-exec on
+    -- game-load + queue_on_teleport from server-hop) can fire in
+    -- parallel. Both scripts set their own token at the top of the
+    -- file within microseconds of each other. Without a settle wait
+    -- here, both scripts can pass the isCurrentInstance() check below
+    -- before either has had a chance to overwrite the other's token,
+    -- and both end up building GUIs. The wait gives whichever script
+    -- sets its token last a chance to actually win.
+    task.wait(0.4)
+    if not isCurrentInstance() then
+        log("double-inject detected, this copy aborting build")
+        return
+    end
     -- Late sweep: kill any stray Rayfield that appeared between startup
-    -- and now (e.g. the other instance's CDN load finally landed).
+    -- and now (e.g. a slower parallel inject's CDN load finally landed).
     killStrayGuis()
     if not isCurrentInstance() then return end
     local ok, err = pcall(buildGui)
@@ -2477,6 +2490,17 @@ end)
 ------------------------------------------------------------------------
 -- Cleanup (registered on _G so re-run can tear the old instance down)
 ------------------------------------------------------------------------
+-- Only register cleanup / expose the API if we're actually the current
+-- instance by now. In a double-inject race the losing copy would
+-- otherwise overwrite the winner's _G entries here (last write wins in
+-- a sync-code race), which caused Eject on the winner's GUI to run
+-- the loser's cleanup - effectively doing nothing useful while leaving
+-- the winner's connections alive.
+if not isCurrentInstance() then
+    log("double-inject detected, this copy not registering cleanup")
+    return
+end
+
 _G.MM2AutoToken_Cleanup = function()
     State.running = false
 
