@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.34"
+local SCRIPT_VERSION = "1.35"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -571,13 +571,29 @@ local function detectElite()
 end
 detectElite()
 
+-- Status flap suppression: if we alternate between the same two
+-- statuses (e.g. "going to next token" <-> "looking for next token")
+-- faster than this window, only log the first flip. The actual status
+-- still updates internally - this just quiets the console.
+local STATUS_FLAP_WINDOW = 3.0
+
 local function setStatus(s)
     if State.lastStatus == s then
-        State.lastStatus = s
         return
     end
+    local now = tick()
+    local isFlap = (
+        State.lastStatus ~= nil
+        and State.statusBeforeLast == s
+        and State.lastStatusLoggedAt
+        and (now - State.lastStatusLoggedAt) < STATUS_FLAP_WINDOW
+    )
+    State.statusBeforeLast = State.lastStatus
     State.lastStatus = s
-    log("status:", s)
+    if not isFlap then
+        State.lastStatusLoggedAt = now
+        log("status:", s)
+    end
 end
 
 local function pruneBlacklist()
@@ -1008,6 +1024,7 @@ local function mainLoop()
             State.attemptedCoins = {}
             State._pathFails = 0
             State._pathFailsSince = nil
+            State._consecPathFails = 0
             task.wait(1.0)
             continue
         end
@@ -1107,7 +1124,14 @@ local function mainLoop()
         end
 
         State.currentTarget = target.instance
-        markAttempted(target.instance)
+        -- Deliberately NOT calling markAttempted() here. The timed
+        -- blacklist (set on failure/success below) is enough to stop us
+        -- retrying a bad coin immediately. Marking every targeted coin
+        -- as "attempted" used to cascade into permanent exclusion of
+        -- every nearby coin whenever we got stuck in a bad position,
+        -- causing the bot to walk past dozens of valid coins to reach
+        -- a far-away unmarked one. markAttempted now only fires on
+        -- confirmed collection (coin despawn).
 
         -- Direct-walk shortcut for very close targets: skip pathfinding entirely
         -- (pathfinder often detours around low furniture it could just walk/jump over).
@@ -1150,6 +1174,7 @@ local function mainLoop()
                     task.wait(0.05)
                 end
                 if reached then
+                    State._consecPathFails = 0
                     task.wait(0.1)
                     continue
                 end
@@ -1161,10 +1186,29 @@ local function mainLoop()
 
         local path = computePath(myPos, target.position)
         if not path then
-            blacklistCoin(target.instance, 5)
-            setStatus("skipping unreachable token")
-            task.wait(0.25)
+            -- Track consecutive pathfind-failures across different
+            -- targets. If a bunch fail in a row, the problem is almost
+            -- certainly OUR position (stuck in geometry), not the
+            -- coins. Stop cascade-blacklisting valid coins - just wait
+            -- a moment so the stuck-watcher / character-added hooks
+            -- can nudge us free, then try again.
+            State._consecPathFails = (State._consecPathFails or 0) + 1
+            if State._consecPathFails >= 3 then
+                -- Only short blacklist (so this coin isn't the first
+                -- thing we pick again on the very next tick) and
+                -- longer settle wait. Don't 45s-blacklist a coin that
+                -- might be perfectly reachable from a different spot.
+                blacklistCoin(target.instance, 1.5)
+                setStatus("looking for next token")
+                task.wait(0.75)
+            else
+                blacklistCoin(target.instance, 5)
+                setStatus("skipping unreachable token")
+                task.wait(0.25)
+            end
             continue
+        else
+            State._consecPathFails = 0
         end
 
         local coinStart   = tick()
@@ -1211,6 +1255,7 @@ local function mainLoop()
 
         if collected or reached then
             State.failureCount[targetInst] = nil
+            State._consecPathFails = 0
             blacklistCoin(targetInst, CONFIG.JUST_COLLECTED_COOLDOWN or 1.2)
             table.insert(State.recentCollects, {
                 pos     = originalPos,
