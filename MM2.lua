@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.33"
+local SCRIPT_VERSION = "1.34"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -160,6 +160,14 @@ local CONFIG = {
     -- Stuck detection
     STUCK_DISTANCE = 1.5,
     STUCK_WINDOW   = 1.2,
+
+    -- Waypoint lookahead: start moving to the next waypoint once we're
+    -- within this many studs of the current one, instead of waiting for
+    -- MoveToFinished to fully arrive. Keeps the humanoid in continuous
+    -- motion so it doesn't look like it's tapping direction keys.
+    -- Only applied to intermediate waypoints; the final waypoint still
+    -- requires full arrival so coin-collection radius triggers correctly.
+    WAYPOINT_LOOKAHEAD = 4.0,
 
     -- Cap (set at startup based on Elite gamepass ownership)
     MAX_OWN_COLLECTS        = 40,
@@ -860,6 +868,7 @@ local function walkPath(path, shouldAbort)
         end
 
         local wp = waypoints[i]
+        local isFinal = (i == #waypoints)
 
         local wantJump = (wp.Action == Enum.PathWaypointAction.Jump)
         if (not wantJump) and i > 1 then
@@ -870,11 +879,16 @@ local function walkPath(path, shouldAbort)
 
         hum:MoveTo(wp.Position)
 
+        -- MoveToFinished watcher (final-arrival signal). For intermediate
+        -- waypoints we don't block on this - we hand off to the next
+        -- waypoint early via lookahead so the humanoid keeps moving.
         local done, reached = false, false
         task.spawn(function()
             reached = hum.MoveToFinished:Wait()
             done = true
         end)
+
+        local lookahead = CONFIG.WAYPOINT_LOOKAHEAD or 4.0
 
         local t0 = tick()
         local lastCheck = 0
@@ -882,9 +896,24 @@ local function walkPath(path, shouldAbort)
         local stuckRef = hrp.Position
         local stuckSince = t0
         local stuckJumped = false
+        local handedOff = false
         while not done do
             if not State.running then State.currentPath = nil; return false end
             local now = tick()
+
+            -- Lookahead handoff for intermediate waypoints: once we're
+            -- close enough, break out early and let the outer loop fire
+            -- MoveTo on the next waypoint. This keeps the humanoid in
+            -- continuous motion instead of micro-stopping between
+            -- waypoints (which looks like key-tapping jitter).
+            if not isFinal then
+                local d = (hrp.Position - wp.Position).Magnitude
+                if d < lookahead then
+                    handedOff = true
+                    break
+                end
+            end
+
             if (not triedPanicJump) and (now - t0) > (CONFIG.WAYPOINT_TIMEOUT * 0.6) then
                 triedPanicJump = true
                 forceJump(hum)
@@ -934,7 +963,10 @@ local function walkPath(path, shouldAbort)
             task.wait(0.05)
         end
 
-        if not reached then
+        -- Final waypoint still requires an actual arrival so the
+        -- collection-radius check can trigger. Intermediate waypoints
+        -- handed off via lookahead don't need to "reach".
+        if isFinal and not handedOff and not reached then
             State.currentPath = nil
             return false
         end
@@ -2119,6 +2151,15 @@ local function buildGui()
         CurrentValue = CONFIG.WAYPOINT_TIMEOUT,
         Flag = "WPT",
         Callback = function(v) CONFIG.WAYPOINT_TIMEOUT = v end,
+    })
+    Debug:CreateSlider({
+        Name = "Waypoint lookahead (smoothness)",
+        Range = { 0, 10 },
+        Increment = 0.5,
+        Suffix = " studs",
+        CurrentValue = CONFIG.WAYPOINT_LOOKAHEAD,
+        Flag = "WPLook",
+        Callback = function(v) CONFIG.WAYPOINT_LOOKAHEAD = v end,
     })
     Debug:CreateSlider({
         Name = "Coin timeout",
