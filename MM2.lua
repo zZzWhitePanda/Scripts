@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.39"
+local SCRIPT_VERSION = "1.40"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -571,27 +571,20 @@ local function detectElite()
 end
 detectElite()
 
--- Status flap suppression: if we alternate between the same two
--- statuses (e.g. "going to next token" <-> "looking for next token")
--- faster than this window, only log the first flip. The actual status
--- still updates internally - this just quiets the console.
-local STATUS_FLAP_WINDOW = 3.0
+-- Statuses that update the GUI label but never log to console.
+-- These fire dozens of times per round in normal operation and
+-- flooded the console with no useful signal.
+local STATUS_NO_LOG = {
+    ["going to next token"]   = true,
+    ["looking for next token"] = true,
+}
 
 local function setStatus(s)
     if State.lastStatus == s then
         return
     end
-    local now = tick()
-    local isFlap = (
-        State.lastStatus ~= nil
-        and State.statusBeforeLast == s
-        and State.lastStatusLoggedAt
-        and (now - State.lastStatusLoggedAt) < STATUS_FLAP_WINDOW
-    )
-    State.statusBeforeLast = State.lastStatus
     State.lastStatus = s
-    if not isFlap then
-        State.lastStatusLoggedAt = now
+    if not STATUS_NO_LOG[s] then
         log("status:", s)
     end
 end
