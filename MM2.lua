@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.36"
+local SCRIPT_VERSION = "1.37"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1467,16 +1467,53 @@ local function loadRayfield()
         return nil
     end
 
-    -- Defensive patch: some executors (Potassium observed) error out
-    -- on the `CoreGui:FindFirstChild("RobloxGui")` branch inside
-    -- Rayfield with "RobloxGui is not a valid member of CoreGui",
-    -- even though FindFirstChild should return nil. Swap it to `nil`
-    -- in the fetched body so Rayfield falls straight through to the
-    -- plain `Rayfield.Parent = CoreGui` branch, which works
-    -- everywhere. gethui() / syn.protect_gui branches are untouched.
+    -- Defensive prep: every known Rayfield build (ours AND sirius.menu's)
+    -- errors on Potassium with "RobloxGui is not a valid member of
+    -- CoreGui". The failing access isn't in the visible Lua source -
+    -- it's inside a LocalScript embedded in the rbxassetid asset
+    -- Rayfield loads via game:GetObjects. We can't patch that from
+    -- here, so we make the access succeed instead: create a dummy
+    -- Folder named "RobloxGui" parented to CoreGui before loading.
+    -- Then any CoreGui.RobloxGui direct access resolves to our stub.
+    local function ensureFakeRobloxGui()
+        local ok, CoreGui = pcall(function()
+            return game:GetService("CoreGui")
+        end)
+        if not ok or not CoreGui then return end
+        local existing = CoreGui:FindFirstChild("RobloxGui")
+        if existing then return end
+        pcall(function()
+            local stub = Instance.new("Folder")
+            stub.Name = "RobloxGui"
+            stub.Parent = CoreGui
+        end)
+    end
+
+    -- Also force the gethui branch in Rayfield: define a global
+    -- gethui if the executor didn't. Rayfield prefers gethui over
+    -- any CoreGui path, so this sidesteps the broken branches entirely.
+    local function ensureGethui()
+        if type(_G.gethui) == "function" then return end
+        if type(rawget(getfenv(0), "gethui")) == "function" then return end
+        local fakeGethui = function()
+            local ok, cg = pcall(function()
+                return game:GetService("CoreGui")
+            end)
+            if ok then return cg end
+            return game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+        end
+        pcall(function() getfenv(0).gethui = fakeGethui end)
+        pcall(function() _G.gethui = fakeGethui end)
+    end
+
+    ensureFakeRobloxGui()
+    ensureGethui()
+
+    -- Secondary belt-and-braces patch on the Lua body: neutralize
+    -- the fallback FindFirstChild branches so Rayfield can't take
+    -- them even if gethui injection fails.
     local function patchBody(body)
         if type(body) ~= "string" then return body end
-        -- gsub is plain string match here (no magic chars in target)
         body = body:gsub(
             'CoreGui:FindFirstChild%("RobloxGui"%)',
             "nil"
