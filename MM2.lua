@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.38"
+local SCRIPT_VERSION = "1.39"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1189,13 +1189,36 @@ local function mainLoop()
             -- Track consecutive pathfind-failures across different
             -- targets. If a bunch fail in a row, the problem is almost
             -- certainly OUR position (stuck in geometry), not the
-            -- coins. Stop cascade-blacklisting valid coins - just wait
-            -- a moment so the stuck-watcher / character-added hooks
-            -- can nudge us free, then try again.
+            -- coins. Stop cascade-blacklisting valid coins - just
+            -- short-blacklist so we don't repick the same one, and
+            -- after a few in a row, actively nudge the bot out of
+            -- whatever geometry it's trapped in.
             State._consecPathFails = (State._consecPathFails or 0) + 1
-            if State._consecPathFails >= 3 then
-                -- Only short blacklist (so this coin isn't the first
-                -- thing we pick again on the very next tick) and
+
+            if State._consecPathFails >= 5 then
+                -- Hard unstick: pathfinding has failed 5 times from
+                -- here, so we're pinned against something. Jump and
+                -- MoveTo a random point 10 studs away in a random
+                -- direction. Changes our start position so the next
+                -- computePath has a chance from somewhere different.
+                setStatus("unsticking")
+                local _, humStuck, hrpStuck = getCharacter()
+                if humStuck and hrpStuck then
+                    pcall(function() forceJump(humStuck) end)
+                    local angle = math.random() * math.pi * 2
+                    local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+                    local nudgeTo = hrpStuck.Position + dir * 10
+                    pcall(function() humStuck:MoveTo(nudgeTo) end)
+                    task.wait(1.2)
+                end
+                -- Clear nearby coin blacklists so the post-unstick
+                -- retargeting isn't biased by the bogus blacklists we
+                -- just set from a bad position.
+                State.blacklist = {}
+                State._consecPathFails = 0
+            elseif State._consecPathFails >= 3 then
+                -- Short blacklist (so this coin isn't the first thing
+                -- we pick again on the very next tick) and a slightly
                 -- longer settle wait. Don't 45s-blacklist a coin that
                 -- might be perfectly reachable from a different spot.
                 blacklistCoin(target.instance, 1.5)
