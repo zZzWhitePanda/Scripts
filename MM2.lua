@@ -3,7 +3,7 @@
 
 -- Bump on every push. Minor (0.01) = small tweak/fix. Major (1.00) =
 -- big feature or overhaul.
-local SCRIPT_VERSION = "1.35"
+local SCRIPT_VERSION = "1.36"
 
 ------------------------------------------------------------------------
 -- Wait for game to finish loading (auto-exec can fire pre-load)
@@ -1467,17 +1467,36 @@ local function loadRayfield()
         return nil
     end
 
+    -- Defensive patch: some executors (Potassium observed) error out
+    -- on the `CoreGui:FindFirstChild("RobloxGui")` branch inside
+    -- Rayfield with "RobloxGui is not a valid member of CoreGui",
+    -- even though FindFirstChild should return nil. Swap it to `nil`
+    -- in the fetched body so Rayfield falls straight through to the
+    -- plain `Rayfield.Parent = CoreGui` branch, which works
+    -- everywhere. gethui() / syn.protect_gui branches are untouched.
+    local function patchBody(body)
+        if type(body) ~= "string" then return body end
+        -- gsub is plain string match here (no magic chars in target)
+        body = body:gsub(
+            'CoreGui:FindFirstChild%("RobloxGui"%)',
+            "nil"
+        )
+        return body
+    end
+
+    -- Cache-buster for the HTTP sources. Without it Potassium's HTTP
+    -- cache can serve a stale Rayfield from a previous session.
+    local cb = "?t=" .. tostring(tick())
+
     -- Source order:
     -- 1. On-disk cache if the executor exposes readfile/isfile
     -- 2. Our own hosted copy (known-good FindFirstChild version)
     -- 3. roproxy mirror of same
-    -- 4. sirius.menu CDN (last-resort - serves a version that crashes
-    --    with 'RobloxGui is not a valid member of CoreGui' on some
-    --    executors incl. Potassium)
+    -- 4. sirius.menu CDN (last-resort)
     local sources = {
         { kind = "disk",  path = "mm2 auto token collector/Rayfield.lua" },
-        { kind = "http",  url  = "https://raw.githubusercontent.com/zZzWhitePanda/Scripts/main/Rayfield.lua" },
-        { kind = "http",  url  = "https://raw.githubusercontent.com.roproxy.com/zZzWhitePanda/Scripts/main/Rayfield.lua" },
+        { kind = "http",  url  = "https://raw.githubusercontent.com/zZzWhitePanda/Scripts/main/Rayfield.lua" .. cb },
+        { kind = "http",  url  = "https://raw.githubusercontent.com.roproxy.com/zZzWhitePanda/Scripts/main/Rayfield.lua" .. cb },
         { kind = "http",  url  = "https://sirius.menu/rayfield" },
     }
 
@@ -1493,6 +1512,7 @@ local function loadRayfield()
             body = tryGet(src.url)
         end
         if body and #body > 100 then
+            body = patchBody(body)
             local ok, mod = pcall(function() return loadstring(body)() end)
             if ok and mod then
                 log("Rayfield loaded from " ..
